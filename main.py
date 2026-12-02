@@ -17,6 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from infra.calendar.tool import MeetingTimeFormatError
 from infra.telemetry import setup_logging, unify_uvicorn_loggers
 from infra.telemetry.middleware import LoggingMiddleware
 from tasks.actions.agent import extract_actions_agent
@@ -159,7 +160,10 @@ class Extra(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     template: str = Field(default="", description="模板 ID（如 general_minutes，留空自动智能分类）")
-    time: str = Field(default="", description="会议起始时间（如 2026/11/13 14:00，待办用于 Calendar 推导）")
+    time: str = Field(
+        default="",
+        description="会议起始时间，仅支持 'YYYY-MM-DD HH:MM:SS' 或 'YYYY-MM-DD HH:MM'（北京时间），待办用于 Calendar 推导",
+    )
     agenda_plan: Optional[AgendaPlan] = Field(
         default=None, description="结构化议程大盘强类型契约 (支持 AgendaPlan 结构字典或 JSON 字符串)"
     )
@@ -311,14 +315,17 @@ async def sync_agent_endpoint(
 
         meeting_time = (body.extra.time or "").strip()
 
-        result = await extract_actions_agent(
-            transcript=transcript_val,
-            meeting_start_time=meeting_time,
-            texts=body.texts,
-            extra={"time": meeting_time},
-            user_id=user_id,
-            request_id=req_id,
-        )
+        try:
+            result = await extract_actions_agent(
+                transcript=transcript_val,
+                meeting_start_time=meeting_time,
+                texts=body.texts,
+                extra={"time": meeting_time},
+                user_id=user_id,
+                request_id=req_id,
+            )
+        except MeetingTimeFormatError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         return JSONResponse(content=result, headers={"X-Request-Id": req_id})
 
     # 2. 同步纪要任务分支 (minutes)

@@ -14,6 +14,7 @@ from typing import Any
 
 from infra.calendar import enrich_actions_deadlines
 from infra.calendar.llm import CalendarLLM
+from infra.calendar.tool import normalize_meeting_start
 from infra.llm.client import LLMClient
 from tasks.actions.prompts import build_actions_system_prompt
 
@@ -128,7 +129,8 @@ async def extract_actions_agent(
 
     Args:
         transcript: 会议原文文本
-        meeting_start_time: 会议开始时间（非空触发态 A，空则触发态 B）
+        meeting_start_time: 会议开始时间（非空触发态 A，空则触发态 B）；仅接受
+            ``YYYY-MM-DD HH:MM:SS`` 或 ``YYYY-MM-DD HH:MM``，非法格式抛 MeetingTimeFormatError
         texts: 辅助参考文本字典（actions_text, keypoints, notes, vision）
         extra: 扩展字段字典（可含 time 等）
         user_id: 用户唯一标识，用于目录物理隔离（默认 "default"）
@@ -146,11 +148,13 @@ async def extract_actions_agent(
     extra_params = extra or {}
 
     # 1. 判定双态触发条件：是否提供了有效会议起始时间
-    start_time_val = (
+    raw_start_time = (
         meeting_start_time.strip()
         if meeting_start_time and meeting_start_time.strip()
         else str(extra_params.get("time") or "").strip()
     )
+    # 严格校验并归一化为 YYYY-MM-DDTHH:MM:SS+08:00；非法格式直接抛错，不再静默降级
+    start_time_val = normalize_meeting_start(raw_start_time)
     has_time = bool(start_time_val)
 
     # 2. 组装输入与 Prompt

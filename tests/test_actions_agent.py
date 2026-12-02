@@ -10,9 +10,9 @@ if str(DEMO_ROOT) not in sys.path:
     sys.path.insert(0, str(DEMO_ROOT))
 
 import pytest
-from infra.calendar.enrich import enrich_actions_deadlines
+from infra.calendar.enrich import _format_iso_deadline, enrich_actions_deadlines
 from infra.calendar.fast_path import try_fast_extract
-from infra.calendar.tool import resolve_deadline
+from infra.calendar.tool import MeetingTimeFormatError, resolve_deadline
 from tasks.actions.agent import (
     build_actions_user_message,
     extract_actions_agent,
@@ -80,12 +80,12 @@ def test_enrich_actions_deadlines_batch():
         # 任务1：明天18:00
         assert res[0]["deadline_raw"] == "明天18:00"
         assert res[0]["deadline_display"] == "2026/10/31 18:00"
-        assert res[0]["deadline"] == "2026-10-31T18:00:00"
+        assert res[0]["deadline"] == "2026-10-31T18:00:00+08:00"
 
         # 任务2：下周五
         assert res[1]["deadline_raw"] == "下周五"
         assert res[1]["deadline_display"] == "2026/11/06"
-        assert res[1]["deadline"] == "2026-11-06T18:00:00"
+        assert res[1]["deadline"] == "2026-11-06T18:00:00+08:00"
 
         # 任务3：尽快 -> None
         assert res[2]["deadline_raw"] == "尽快"
@@ -96,6 +96,47 @@ def test_enrich_actions_deadlines_batch():
         assert res[3]["deadline"] is None
 
     asyncio.run(_test())
+
+
+def test_format_iso_deadline_specific_datetime():
+    """具体日期时间 -> 归一化为 YYYY-MM-DDTHH:MM:SS+08:00。"""
+    # HH:MM 自动补齐秒
+    assert _format_iso_deadline({"deadline": "2026/10/31 18:00"}) == "2026-10-31T18:00:00+08:00"
+    # 已含秒的具体时刻保持不变
+    assert _format_iso_deadline({"deadline": "2026/10/31 18:00:00"}) == "2026-10-31T18:00:00+08:00"
+    # 斜杠日期统一替换为短横线
+    assert _format_iso_deadline({"deadline": "2026/01/01 00:00"}) == "2026-01-01T00:00:00+08:00"
+
+
+def test_format_iso_deadline_pure_date_defaults_to_18():
+    """纯日期且无 time_slot -> 默认 18:00:00 并绑定 +08:00。"""
+    assert _format_iso_deadline({"deadline": "2026/11/06"}) == "2026-11-06T18:00:00+08:00"
+    assert _format_iso_deadline({"deadline": "2026/11/06", "time_slot": None}) == "2026-11-06T18:00:00+08:00"
+
+
+@pytest.mark.parametrize(
+    "slot,expected_time",
+    [
+        ("上午", "12:00:00"),
+        ("中午", "13:00:00"),
+        ("下午", "18:00:00"),
+        ("下班前", "18:00:00"),
+        ("晚上", "23:59:59"),
+    ],
+)
+def test_format_iso_deadline_time_slot_mapping(slot, expected_time):
+    """纯日期 + time_slot -> 映射到对应时刻并绑定 +08:00。"""
+    assert (
+        _format_iso_deadline({"deadline": "2026/11/06", "time_slot": slot})
+        == f"2026-11-06T{expected_time}+08:00"
+    )
+
+
+def test_format_iso_deadline_none_cases():
+    """无 deadline / 空值 -> None（不产生时间戳）。"""
+    assert _format_iso_deadline({}) is None
+    assert _format_iso_deadline({"deadline": None}) is None
+    assert _format_iso_deadline({"deadline": ""}) is None
 
 
 def test_normalize_action_item():
@@ -233,7 +274,7 @@ def test_extract_actions_agent_mock_dual_states(tmp_path: Path):
         assert res_a["actions"][0]["deadline"] == "明天18:00"
         # actions_update 回填了绝对时间
         assert res_a["actions_update"][0]["deadline_display"] == "2026/10/31 18:00"
-        assert res_a["actions_update"][0]["deadline"] == "2026-10-31T18:00:00"
+        assert res_a["actions_update"][0]["deadline"] == "2026-10-31T18:00:00+08:00"
 
         # 验证 data.text 返回平铺待办且 file_name 对齐
         assert res_a["data"]["file_name"] == "actions_update.json"
@@ -286,5 +327,91 @@ def test_extract_actions_agent_mock_dual_states(tmp_path: Path):
 
         out_file_update_b = out_file_b.parent / "actions_update.json"
         assert not out_file_update_b.is_file()
+
+    asyncio.run(_test())
+
+
+def test_extract_actions_agent_invalid_time_raises(tmp_path: Path):
+    """严格 time 契约：非法 meeting_start_time / extra.time 必须在调用 LLM 前抛
+    MeetingTimeFormatError，不再静默降级为态 B。"""
+    mock_client = MagicMock()
+    mock_client.chat_json = AsyncMock(return_value={"actions": []})
+
+    async def _test():
+        # 1) meeting_start_time 非法（斜杠日期）
+        with pytest.raises(MeetingTimeFormatError):
+            await extract_actions_agent(
+                transcript="会议讨论实录...",
+                meeting_start_time="2026/11/13 14:00",
+                user_id="user_bad_a",
+                request_id="req_bad_a",
+                output_path=tmp_path / "bad_a" / "actions.json",
+                llm_client=mock_client,
+            )
+
+        # 2) meeting_start_time 非法（形态合法但日期不存在）
+        with pytest.raises(MeetingTimeFormatError):
+            await extract_actions_agent(
+                transcript="会议讨论实录...",
+                meeting_start_time="2026-02-30 10:00",
+                user_id="user_bad_b",
+                request_id="req_bad_b",
+                output_path=tmp_path / "bad_b" / "actions.json",
+                llm_client=mock_client,
+            )
+
+        # 3) extra.time 非法（未传 meeting_start_time，回落到 extra.time）
+        with pytest.raises(MeetingTimeFormatError):
+            await extract_actions_agent(
+                transcript="会议讨论实录...",
+                extra={"time": "2026-11-13"},
+                user_id="user_bad_c",
+                request_id="req_bad_c",
+                output_path=tmp_path / "bad_c" / "actions.json",
+                llm_client=mock_client,
+            )
+
+        # 非法时间应在 LLM 调用前被拦截
+        mock_client.chat_json.assert_not_called()
+
+    asyncio.run(_test())
+
+
+def test_extract_actions_agent_empty_time_still_state_b(tmp_path: Path):
+    """空 / 纯空白 time 仍走态 B：跳过 Calendar，不产生 actions_update。"""
+    mock_client = MagicMock()
+    mock_client.chat_json = AsyncMock(
+        return_value={
+            "actions": [
+                {
+                    "title": "方案编写",
+                    "item": "梳理总体技术架构设计方案",
+                    "owner": "王五",
+                    "deadline": "下周五",
+                }
+            ]
+        }
+    )
+
+    async def _test():
+        for idx, kwargs in enumerate(
+            [
+                {"meeting_start_time": "", "extra": {}},
+                {"meeting_start_time": "   ", "extra": {}},
+                {"meeting_start_time": "", "extra": {"time": "   "}},
+            ]
+        ):
+            res = await extract_actions_agent(
+                transcript="会议讨论实录...",
+                user_id=f"user_empty_{idx}",
+                request_id=f"req_empty_{idx}",
+                output_path=tmp_path / f"empty_{idx}" / "actions.json",
+                llm_client=mock_client,
+                **kwargs,
+            )
+            assert res["monitor"]["calendar_executed"] is False
+            assert "actions_update" not in res
+            assert res["data"]["file_name"] == "actions.json"
+            assert len(res["actions"]) == 1
 
     asyncio.run(_test())

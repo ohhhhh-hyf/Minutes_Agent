@@ -192,7 +192,7 @@ def test_sync_actions_dual_state_with_time(mock_chat_json):
     # 验证 actions_update 回填了绝对时间
     act_update = res["actions_update"][0]
     assert act_update["deadline_display"] == "2026/10/31 18:00"
-    assert act_update["deadline"] == "2026-10-31T18:00:00"
+    assert act_update["deadline"] == "2026-10-31T18:00:00+08:00"
 
     # 验证落盘文件：actions.json 与 actions_update.json 独立存在且均为纯平铺数组
     expected_file = DEMO_ROOT / "data" / user_id / "output" / request_id / "actions.json"
@@ -278,6 +278,60 @@ def test_sync_actions_dual_state_without_time(mock_chat_json):
     files = list(output_dir.iterdir())
     assert len(files) == 1
     assert files[0].name == "actions.json"
+
+
+@patch("infra.llm.client.LLMClient.chat_json")
+def test_sync_actions_invalid_time_returns_422(mock_chat_json):
+    """测试 POST /api/agent/v1 (task='actions'): 非法 time 返回 422，且不触发 LLM 调用。"""
+    user_id = "user_act_bad_time"
+    request_id = "req_act_bad_time"
+
+    req_body = {
+        "task": "actions",
+        "texts": {
+            "transcript": "李四负责核心链路性能压测，明天18:00前完成...",
+        },
+        "extra": {
+            "time": "2026/11/13 14:00",  # 斜杠格式，非法
+        },
+    }
+    headers = {
+        "X-User-Id": user_id,
+        "X-Request-Id": request_id,
+    }
+
+    response = client.post("/api/agent/v1", json=req_body, headers=headers)
+    assert response.status_code == 422
+
+    detail = response.json()["detail"]
+    assert "仅支持" in detail
+    assert "2026/11/13 14:00" in detail
+
+    # 非法时间应在调用 LLM 前被拦截
+    mock_chat_json.assert_not_called()
+
+
+@patch("infra.llm.client.LLMClient.chat_json")
+def test_sync_actions_invalid_calendar_date_returns_422(mock_chat_json):
+    """测试 POST /api/agent/v1 (task='actions'): 形态合法但日期不存在同样返回 422。"""
+    req_body = {
+        "task": "actions",
+        "texts": {
+            "transcript": "李四负责核心链路性能压测，明天18:00前完成...",
+        },
+        "extra": {
+            "time": "2026-02-30 10:00",  # 2 月 30 日不存在
+        },
+    }
+    headers = {
+        "X-User-Id": "user_act_bad_date",
+        "X-Request-Id": "req_act_bad_date",
+    }
+
+    response = client.post("/api/agent/v1", json=req_body, headers=headers)
+    assert response.status_code == 422
+    assert "不是合法的日期时间" in response.json()["detail"]
+    mock_chat_json.assert_not_called()
 
 
 @patch("infra.llm.client.LLMClient.stream_text")
