@@ -851,3 +851,122 @@ def test_extract_actions_agent_state_b_eight_fields(tmp_path: Path):
         assert res["actions"][0]["origin"] == "ai"
 
     asyncio.run(_test())
+
+
+
+def test_build_user_actions_message_adaptive_context():
+    """短会议直通全文；长会议按前600字/后300字沿句边界切片且不超5000字；空原文不附带参考。"""
+    from tasks.actions.agent import (
+        FULL_CONTEXT_MAX_CHARS,
+        LOCAL_CONTEXT_MAX_CHARS,
+        build_user_actions_message,
+    )
+
+    # 1. 空原文
+    msg_empty = build_user_actions_message(["把压测报告发一下"], transcript="   ")
+    assert "【用户标记待办原文】" in msg_empty
+    assert "【会议原文参考】" not in msg_empty
+
+    # 2. 短会议直通全文
+    short_transcript = "张三：今天讨论支付重构。\n李四：我周五前把压测报告发一下。"
+    msg_short = build_user_actions_message(["把压测报告发一下"], transcript=short_transcript)
+    assert "【会议原文参考】" in msg_short
+    assert short_transcript in msg_short
+
+    # 3. 长会议局部切片（> 5000 字）
+    filler_lines = [f"第{i:03d}句：这是一段很长的背景讨论用于填充会议长度，确保超过五千字阈值。" for i in range(180)]
+    target_idx = 90
+    filler_lines[target_idx - 2] = "李四：关于支付网关压测，大家确认一下谁来发报告。"
+    filler_lines[target_idx] = "王五：我这周五下班前把支付压测报告发群里。"
+    filler_lines[target_idx + 1] = "张三：好的，赵六配合提供测试数据。"
+    long_transcript = "\n".join(filler_lines)
+    assert len(long_transcript) > FULL_CONTEXT_MAX_CHARS
+
+    msg_long = build_user_actions_message(["把支付压测报告发群里"], transcript=long_transcript)
+    assert "【会议原文参考】" in msg_long
+    ref_part = msg_long.split("【会议原文参考】\n", 1)[1]
+    assert len(ref_part) <= LOCAL_CONTEXT_MAX_CHARS
+    assert "李四：关于支付网关压测" in ref_part
+    assert "王五：我这周五下班前把支付压测报告发群里" in ref_part
+    assert "张三：好的，赵六配合提供测试数据" in ref_part
+
+
+def test_extract_actions_agent_empty_transcript_raises(tmp_path: Path):
+    """transcript 为空时必须在调用 LLM 前直接报错。"""
+    client, calls = _make_dual_channel_client()
+
+    async def _test():
+        with pytest.raises(ValueError, match="transcript 不能为空"):
+            await extract_actions_agent(
+                transcript="   ",
+                texts={"actions_text": ["提交测试报告"]},
+                output_path=tmp_path / "empty_tr" / "actions.json",
+                llm_client=client,
+            )
+        assert calls == {"ai": 0, "user": 0}
+
+    asyncio.run(_test())
+
+
+def test_merge_user_ai_relaxed_owner_deadline_and_field_fusion():
+    """merge_user_ai 支持 owner 包含/拆分兼容、deadline 包含取更精确、title 匹配、acc/dep 拼接。"""
+    from tasks.actions.merge import merge_user_ai
+
+    user_actions = [
+        _action(
+            "把接口联调文档发给王五看下",
+            title="发送接口联调文档",
+            owner="张三",
+            deadline="周五",
+            collaborators=["王五"],
+            acceptance_criteria="王五确认",
+            dependency="接口冻结",
+        )
+    ]
+    ai_actions = [
+        _action(
+            "张三完成接口联调文档输出并同步评审",
+            title="发送接口联调文档",
+            owner="张三、李四",
+            deadline="本周五下班前",
+            collaborators=["李四"],
+            acceptance_criteria="补充压测数据",
+            dependency="接口冻结并发布",
+        )
+    ]
+
+    merged = merge_user_ai(user_actions, ai_actions)
+    assert len(merged) == 1
+    item = merged[0]
+    assert item["origin"] == "user"
+    assert item["title"] == "发送接口联调文档"
+    assert item["item"] == "把接口联调文档发给王五看下"
+    assert item["owner"] == "张三、李四"
+    assert item["deadline"] == "本周五下班前"
+    assert item["collaborators"] == ["王五", "李四"]
+    assert item["acceptance_criteria"] == "王五确认；补充压测数据"
+    assert item["dependency"] == "接口冻结并发布"
+
+
+def test_merge_user_ai_containment_length_guard():
+    """短串长度 < 4 时不触发 containment 捷径，避免无 owner 短词误合并。"""
+    from tasks.actions.merge import merge_user_ai
+
+    user_actions = [_action("写报告", title="写报告", owner=None)]
+    ai_actions = [_action("写报告财务", title="写报告财务", owner="李四")]
+
+    merged = merge_user_ai(user_actions, ai_actions)
+    assert len(merged) == 2
+    assert [m["origin"] for m in merged] == ["user", "ai"]
+
+
+def test_check_user_coverage_char_fallback():
+    """代词消歧改写后，单字覆盖率 >= 0.60 仍判定为已覆盖。"""
+    from tasks.actions.coverage import check_user_coverage
+
+    res = check_user_coverage(
+        ["把支付压测报告发群里"],
+        [_action("发送支付压测报告至项目群", title="发送支付压测报告")],
+    )
+    assert res.covered == [0]
+    assert res.dropped == []

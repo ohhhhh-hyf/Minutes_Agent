@@ -8,8 +8,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +52,138 @@ def _format_aux_item(data: Any) -> str:
 
 _ALLOWED_TEXT_KEYS = {"transcript", "actions_text", "keypoints", "notes", "vision_info"}
 
+FULL_CONTEXT_MAX_CHARS = 5000
+LOCAL_CONTEXT_MAX_CHARS = 5000
+PRE_CONTEXT_CHARS = 600
+POST_CONTEXT_CHARS = 300
+CONTEXT_LOCATE_THRESHOLD = 0.45
+
+_LOCATE_PUNCT_RE = re.compile(r"[\s，。；：、！？,.;:!?（）()\[\]【】《》\"'“”‘’\-—_/\\|]+")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?])")
+
+
+def _norm_for_locate(text: str) -> str:
+    return _LOCATE_PUNCT_RE.sub("", text).lower()
+
+
+def _split_transcript_sentences(transcript: str) -> list[str]:
+    """按换行与句末标点切分会议原文，保持原始顺序。"""
+    sentences: list[str] = []
+    for raw_line in transcript.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if len(line) <= 200:
+            sentences.append(line)
+        else:
+            for part in _SENTENCE_SPLIT_RE.split(line):
+                p = part.strip()
+                if p:
+                    sentences.append(p)
+    return sentences
+
+
+def _locate_anchor_indices(
+    sentences: list[str], actions_text: list[str]
+) -> list[int]:
+    """为每条用户标记定位最匹配的原文句索引。"""
+    norm_sentences = [_norm_for_locate(s) for s in sentences]
+    hits: list[int] = []
+    for query in actions_text:
+        norm_q = _norm_for_locate(query)
+        if not norm_q:
+            continue
+
+        matched_idx: int | None = None
+        if len(norm_q) >= 4:
+            for idx, norm_s in enumerate(norm_sentences):
+                if not norm_s:
+                    continue
+                if norm_q in norm_s or (len(norm_s) >= 4 and norm_s in norm_q):
+                    matched_idx = idx
+                    break
+
+        if matched_idx is None:
+            best_score = 0.0
+            best_idx: int | None = None
+            for idx, norm_s in enumerate(norm_sentences):
+                if not norm_s:
+                    continue
+                score = SequenceMatcher(None, norm_q, norm_s).ratio()
+                if score > best_score:
+                    best_score = score
+                    best_idx = idx
+            if best_idx is not None and best_score >= CONTEXT_LOCATE_THRESHOLD:
+                matched_idx = best_idx
+
+        if matched_idx is not None:
+            hits.append(matched_idx)
+    return hits
+
+
+def _slice_windows_by_budget(
+    sentences: list[str],
+    hits: list[int],
+    pre_chars: int,
+    post_chars: int,
+) -> str:
+    """按字符预算沿完整句边界扩窗并合并重叠区间。"""
+    intervals: list[tuple[int, int]] = []
+    n = len(sentences)
+    for idx in hits:
+        left = idx
+        acc_pre = 0
+        while left > 0 and acc_pre < pre_chars:
+            left -= 1
+            acc_pre += len(sentences[left]) + 1
+
+        right = idx
+        acc_post = 0
+        while right < n - 1 and acc_post < post_chars:
+            right += 1
+            acc_post += len(sentences[right]) + 1
+
+        intervals.append((left, right))
+
+    intervals.sort()
+    merged: list[list[int]] = []
+    for start, end in intervals:
+        if not merged or start > merged[-1][1] + 1:
+            merged.append([start, end])
+        else:
+            merged[-1][1] = max(merged[-1][1], end)
+
+    chunks = ["\n".join(sentences[s : e + 1]) for s, e in merged]
+    return "\n...\n".join(chunks)
+
+
+def _build_user_context(transcript: str, actions_text: list[str]) -> str:
+    """为用户通道构建自适应原文上下文（5000字直通，超出按字符预算切片）。"""
+    text = (transcript or "").strip()
+    if not text:
+        return ""
+    if len(text) <= FULL_CONTEXT_MAX_CHARS:
+        return text
+
+    sentences = _split_transcript_sentences(text)
+    if not sentences:
+        return text[:LOCAL_CONTEXT_MAX_CHARS]
+
+    hits = _locate_anchor_indices(sentences, actions_text)
+    if not hits:
+        return f"{text[:2000].rstrip()}\n...\n{text[-2000:].lstrip()}"
+
+    context = _slice_windows_by_budget(
+        sentences, hits, PRE_CONTEXT_CHARS, POST_CONTEXT_CHARS
+    )
+    if len(context) > LOCAL_CONTEXT_MAX_CHARS:
+        context = _slice_windows_by_budget(
+            sentences, hits, PRE_CONTEXT_CHARS // 2, POST_CONTEXT_CHARS // 2
+        )
+    if len(context) > LOCAL_CONTEXT_MAX_CHARS:
+        context = context[:LOCAL_CONTEXT_MAX_CHARS].rstrip()
+    return context
+
 
 def _validate_texts_keys(texts: dict[str, Any] | None) -> dict[str, Any]:
     """校验 texts 仅包含受支持的 key。"""
@@ -78,14 +212,19 @@ def build_ai_actions_message(transcript: str, texts: dict[str, Any] | None = Non
     return "\n\n".join(parts)
 
 
-def build_user_actions_message(actions_text: list[str]) -> str:
-    """用户通道 User Message：直接传数组，不编号。"""
+def build_user_actions_message(
+    actions_text: list[str], transcript: str = ""
+) -> str:
+    """用户通道 User Message：actions_text 数组 + 自适应原文参考。"""
     if not isinstance(actions_text, list) or not all(
         isinstance(x, str) and x.strip() for x in actions_text
     ):
         raise ValueError("actions_text 必须是非空字符串组成的数组")
     payload = [x.strip() for x in actions_text]
-    return "【用户标记待办原文】\n" + json.dumps(payload, ensure_ascii=False)
+    parts = ["【用户标记待办原文】\n" + json.dumps(payload, ensure_ascii=False)]
+    if context := _build_user_context(transcript, payload):
+        parts.append(f"【会议原文参考】\n{context}")
+    return "\n\n".join(parts)
 
 
 def _parse_actions_response(res: Any) -> list[dict[str, Any]]:
@@ -268,6 +407,9 @@ async def extract_actions_agent(
     Returns:
         包含 actions（及 actions_update，若有）、code、message、monitor 等标准字段的响应字典
     """
+    if not isinstance(transcript, str) or not transcript.strip():
+        raise ValueError("transcript 不能为空")
+
     start_time = time.perf_counter()
     req_id = request_id or uuid.uuid4().hex
     uid = user_id or "default"
@@ -295,7 +437,11 @@ async def extract_actions_agent(
 
     # 2. 组装两个通道的输入与 Prompt
     ai_message = build_ai_actions_message(transcript=transcript, texts=texts)
-    user_message = build_user_actions_message(actions_text) if actions_text else ""
+    user_message = (
+        build_user_actions_message(actions_text, transcript=transcript)
+        if actions_text
+        else ""
+    )
 
     # 3. 双通道并行抽取；任一通道失败不影响另一通道
     async def _run_ai() -> list[dict[str, Any]]:

@@ -171,8 +171,8 @@ def test_merge_user_priority_and_collaborators_union():
     assert merged["title"] == "用户标题"
     assert merged["owner"] == "张三"
     assert merged["deadline"] == "下周三"
-    assert merged["acceptance_criteria"] == "用户验收"
-    assert merged["dependency"] == "用户依赖"
+    assert merged["acceptance_criteria"] == "用户验收；AI 验收"
+    assert merged["dependency"] == "用户依赖；AI 依赖"
     # 并集去重，用户项在前
     assert merged["collaborators"] == ["李四", "王五", "赵六"]
 

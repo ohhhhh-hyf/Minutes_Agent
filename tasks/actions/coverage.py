@@ -14,6 +14,7 @@ from typing import Any
 MIN_SUBSTRING_LEN = 4
 JACCARD_THRESHOLD = 0.50
 OVERLAP_THRESHOLD = 0.50
+CHAR_COVERAGE_THRESHOLD = 0.60
 
 _PUNCT_RE = re.compile(r"[\s，。；：、！？,.;:!?（）()\[\]【】《》\"'“”‘’\-—_/\\|]+")
 _TIME_RE = re.compile(
@@ -67,6 +68,10 @@ def _is_covered(input_text: str, action_text: str) -> bool:
         return True
     if _jaccard(_ngrams(a, 3), _ngrams(b, 3)) >= OVERLAP_THRESHOLD:
         return True
+    if len(a) >= MIN_SUBSTRING_LEN:
+        chars_a, chars_b = set(a), set(b)
+        if chars_a and (len(chars_a & chars_b) / len(chars_a)) >= CHAR_COVERAGE_THRESHOLD:
+            return True
     return False
 
 
