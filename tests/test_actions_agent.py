@@ -1,6 +1,7 @@
 """阶段五单元自测：Calendar 绝对时间解析、待办提取 Agent 与时间回填集成。"""
 import asyncio
 import json
+import logging
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -14,13 +15,16 @@ from infra.calendar.enrich import _format_iso_deadline, enrich_actions_deadlines
 from infra.calendar.fast_path import try_fast_extract
 from infra.calendar.tool import MeetingTimeFormatError, resolve_deadline
 from tasks.actions.agent import (
-    build_actions_user_message,
+    STANDARD_ACTION_FIELDS,
+    build_ai_actions_message,
+    build_user_actions_message,
     extract_actions_agent,
     normalize_action_item,
 )
 from tasks.actions.prompts import (
-    ACTION_ITEMS_GENERATION_SYSTEM_PROMPT,
-    build_actions_system_prompt,
+    ACTION_FIELD_SPEC,
+    AI_ACTIONS_SYSTEM_PROMPT,
+    USER_ACTIONS_SYSTEM_PROMPT,
 )
 
 
@@ -156,6 +160,8 @@ def test_normalize_action_item():
     assert norm["title"] == "架构压测"
     assert norm["owner"] == "张三"
     assert norm["collaborators"] == ["李四", "王五"]
+    # 默认 origin="ai"，返回值需携带 origin 标记
+    assert norm["origin"] == "ai"
 
     # 缺少责任人 -> 严格过滤为 None
     invalid_no_owner = {
@@ -174,44 +180,101 @@ def test_normalize_action_item():
     assert normalize_action_item(invalid_no_item) is None
 
 
+@pytest.mark.parametrize(
+    "owner",
+    [None, "", "   ", "null", "none", "未指定", "待定"],
+)
+def test_normalize_action_item_ai_requires_owner(owner):
+    """origin="ai"：owner 缺失/空/占位符 -> 严格过滤为 None。"""
+    raw = {"title": "安全巡检", "item": "组织安全巡检", "owner": owner}
+    assert normalize_action_item(raw, origin="ai") is None
+
+
+def test_normalize_action_item_user_owner_optional():
+    """origin="user"：owner 可为空，条目保留且 owner=None，origin 标记为 user。"""
+    raw = {"title": "提交测试报告", "item": "提交测试报告", "owner": None}
+    norm = normalize_action_item(raw, origin="user")
+    assert norm is not None
+    assert norm["owner"] is None
+    assert norm["origin"] == "user"
+    assert norm["item"] == "提交测试报告"
+
+
+def test_normalize_action_item_user_title_item_fallback():
+    """origin="user"：item 缺失回退 title；title 缺失取 item 前 12 字。"""
+    # item 缺失，回退 title
+    raw_item_missing = {"title": "整理测试文档", "owner": None}
+    norm_a = normalize_action_item(raw_item_missing, origin="user")
+    assert norm_a is not None
+    assert norm_a["item"] == "整理测试文档"
+    assert norm_a["title"] == "整理测试文档"
+
+    # title 缺失，取 item 前 12 字
+    raw_title_missing = {"item": "这是一个很长的待办事项描述内容", "owner": None}
+    norm_b = normalize_action_item(raw_title_missing, origin="user")
+    assert norm_b is not None
+    assert norm_b["title"] == raw_title_missing["item"][:12]
+    assert norm_b["item"] == raw_title_missing["item"]
+
+    # item / title 均为空 -> 过滤
+    assert normalize_action_item({"title": "", "item": "", "owner": None}, origin="user") is None
+
+
+def test_normalize_action_item_invalid_origin_raises():
+    """origin 非 user/ai -> ValueError。"""
+    with pytest.raises(ValueError, match="origin"):
+        normalize_action_item({"title": "x", "item": "x", "owner": "张三"}, origin="robot")
+
+
+def test_standard_action_fields_contains_origin():
+    """标准字段集合已纳入 origin。"""
+    assert "origin" in STANDARD_ACTION_FIELDS
+
+
 def test_build_actions_user_message_and_prompt():
-    """测试待办 User Message 与 System Prompt 多源辅助块组装。"""
+    """测试原文通道消息组装、用户通道数组序列化与非法 key 拦截。"""
+    # 0. 两通道共享字段规范，但 System Prompt 各自独立
+    assert "【字段规范】" in ACTION_FIELD_SPEC
+    assert ACTION_FIELD_SPEC in AI_ACTIONS_SYSTEM_PROMPT
+    assert ACTION_FIELD_SPEC in USER_ACTIONS_SYSTEM_PROMPT
+    assert "会议待办事项提取专家" in AI_ACTIONS_SYSTEM_PROMPT
+    assert "用户标记待办结构化专家" in USER_ACTIONS_SYSTEM_PROMPT
+
     texts = {
-        "actions_text": "张三提到下周五前完成方案",
+        "actions_text": ["张三提到下周五前完成方案"],
         "keypoints": "核心重点保障系统不崩",
         "notes": "划线：李四承诺明天给反馈",
         "vision_info": "架构拓扑图显示支持5000TPS",
     }
-    msg = build_actions_user_message("会议讨论...", texts=texts)
-    assert "【会议原文】" in msg
-    assert "【用户标记待办原文】" in msg
-    assert "【用户核心关键点】" in msg
-    assert "【用户划线原话与笔记】" in msg
-    assert "【视觉信息参考(OCR)】" in msg
 
-    prompt = build_actions_system_prompt(msg)
-    assert "用户标记待办原文参考" in prompt
-    assert "用户关键点参考" in prompt
-    assert "用户划线原话与笔记参考" in prompt
-    assert "视觉信息参考(OCR)" in prompt
+    # 1. 原文通道：包含 transcript + 三类辅助块，且排除 actions_text
+    ai_msg = build_ai_actions_message("会议讨论...", texts=texts)
+    assert "【会议原文】" in ai_msg
+    assert "【用户核心关键点】" in ai_msg
+    assert "【用户划线原话与笔记】" in ai_msg
+    assert "【视觉信息参考(OCR)】" in ai_msg
+    assert "核心重点保障系统不崩" in ai_msg
+    assert "架构拓扑图显示支持5000TPS" in ai_msg
+    # actions_text 内容及用户通道标题不得出现在原文通道消息中
+    assert "张三提到下周五前完成方案" not in ai_msg
+    assert "【用户标记待办原文】" not in ai_msg
 
-    # 严格校验：传入废弃别名 candidate_actions / core_points / user_notes / ocr / vision 必须报错
-    import pytest
+    # 2. 用户通道：数组序列化为 JSON，且不含 transcript
+    user_msg = build_user_actions_message(
+        ["1. EPC需提供合同确认函", "  2. 完成预算审批  "]
+    )
+    assert "【用户标记待办原文】" in user_msg
+    assert "会议讨论..." not in user_msg
+    # 元素被 strip 后以 JSON 数组形式呈现
+    assert '["1. EPC需提供合同确认函", "2. 完成预算审批"]' in user_msg
 
+    # 3. 原文通道：未知 key 别名必须报错
     with pytest.raises(ValueError, match="仅支持"):
-        build_actions_user_message("会议讨论...", texts={"candidate_actions": "待办"})
+        build_ai_actions_message("会议讨论...", texts={"candidate_actions": "待办"})
 
-    with pytest.raises(ValueError, match="仅支持"):
-        build_actions_user_message("会议讨论...", texts={"core_points": "关键点"})
-
-    with pytest.raises(ValueError, match="仅支持"):
-        build_actions_user_message("会议讨论...", texts={"user_notes": "笔记"})
-
-    with pytest.raises(ValueError, match="仅支持"):
-        build_actions_user_message("会议讨论...", texts={"ocr": "图片"})
-
-    with pytest.raises(ValueError, match="仅支持"):
-        build_actions_user_message("会议讨论...", texts={"vision": "图片"})
+    # 4. 用户通道：非数组输入必须报错
+    with pytest.raises(ValueError, match="非空字符串组成的数组"):
+        build_user_actions_message("not-a-list")
 
 
 def test_extract_actions_agent_mock_dual_states(tmp_path: Path):
@@ -269,6 +332,8 @@ def test_extract_actions_agent_mock_dual_states(tmp_path: Path):
         assert "actions_update" in res_a
         assert len(res_a["actions"]) == 2
         assert len(res_a["actions_update"]) == 2
+        # 原文通道产出的待办均标记 origin="ai"
+        assert all(act["origin"] == "ai" for act in res_a["actions"])
 
         # 原始 actions 字段保留原话
         assert res_a["actions"][0]["deadline"] == "明天18:00"
@@ -313,6 +378,7 @@ def test_extract_actions_agent_mock_dual_states(tmp_path: Path):
         assert "actions_update" not in res_b
         assert res_b["monitor"]["calendar_executed"] is False
         assert len(res_b["actions"]) == 2
+        assert all(act["origin"] == "ai" for act in res_b["actions"])
 
         # 验证 data.text 返回平铺待办且 file_name 对齐
         assert res_b["data"]["file_name"] == "actions.json"
@@ -413,5 +479,375 @@ def test_extract_actions_agent_empty_time_still_state_b(tmp_path: Path):
             assert "actions_update" not in res
             assert res["data"]["file_name"] == "actions.json"
             assert len(res["actions"]) == 1
+
+    asyncio.run(_test())
+
+
+def test_extract_actions_agent_rejects_non_list_actions_text(tmp_path: Path):
+    """严格类型契约：texts['actions_text'] 存在但不是 list -> 在调用 LLM 前抛 ValueError。"""
+    mock_client = MagicMock()
+    mock_client.chat_json = AsyncMock(return_value={"actions": []})
+
+    async def _test():
+        with pytest.raises(ValueError, match="actions_text 必须是非空字符串组成的数组"):
+            await extract_actions_agent(
+                transcript="会议讨论实录...",
+                texts={"actions_text": "not-a-list"},
+                user_id="user_bad_text",
+                request_id="req_bad_text",
+                output_path=tmp_path / "bad_text" / "actions.json",
+                llm_client=mock_client,
+            )
+
+        # 类型校验发生在 LLM 调用之前
+        mock_client.chat_json.assert_not_called()
+
+    asyncio.run(_test())
+
+
+# ── 阶段五：双通道（用户通道 + 原文通道）编排层单测 ──────────────────────────
+
+_USER_MARKER = "用户标记待办结构化专家"
+_AI_MARKER = "会议待办事项提取专家"
+
+
+def _make_dual_channel_client(
+    *,
+    ai_response=None,
+    user_response=None,
+    ai_error=None,
+    user_error=None,
+):
+    """构造能按 system_prompt 区分两个通道的 mock LLM 客户端。
+
+    返回 (client, calls)，calls 记录每个通道被调用次数，便于验证重试行为。
+    """
+    calls = {"ai": 0, "user": 0}
+
+    async def _chat_json(*args, **kwargs):
+        system_prompt = kwargs.get("system_prompt", "") or ""
+        if _USER_MARKER in system_prompt:
+            calls["user"] += 1
+            if user_error is not None:
+                raise user_error
+            return user_response
+        if _AI_MARKER in system_prompt:
+            calls["ai"] += 1
+            if ai_error is not None:
+                raise ai_error
+            return ai_response
+        raise AssertionError(f"unexpected system_prompt: {system_prompt[:40]!r}")
+
+    mock_client = MagicMock()
+    mock_client.chat_json = AsyncMock(side_effect=_chat_json)
+    return mock_client, calls
+
+
+def _action(
+    item: str,
+    *,
+    title: str | None = None,
+    owner=None,
+    deadline=None,
+    collaborators=None,
+    acceptance_criteria=None,
+    dependency=None,
+):
+    return {
+        "title": title if title is not None else item[:12],
+        "item": item,
+        "owner": owner,
+        "deadline": deadline,
+        "collaborators": collaborators or [],
+        "acceptance_criteria": acceptance_criteria,
+        "dependency": dependency,
+    }
+
+
+def test_extract_actions_agent_dual_channel_merges_duplicate(tmp_path: Path):
+    """双通道成功：用户条目与 AI 条目重复时合并为一条，origin=user，AI 补缺；AI-only 保留 origin=ai。"""
+    user_resp = {
+        "actions": [_action("提交测试报告", owner=None, deadline=None)],
+    }
+    ai_resp = {
+        "actions": [
+            _action(
+                "提交测试报告",
+                owner="张三",
+                deadline="下周五",
+                acceptance_criteria="通过评审",
+                collaborators=["李四"],
+            ),
+            _action("准备预发环境", owner="李四"),
+        ],
+    }
+    client, calls = _make_dual_channel_client(ai_response=ai_resp, user_response=user_resp)
+
+    async def _test():
+        res = await extract_actions_agent(
+            transcript="会议原文...",
+            texts={"actions_text": ["提交测试报告"]},
+            user_id="u_dual_merge",
+            request_id="r_dual_merge",
+            output_path=tmp_path / "dual_merge" / "actions.json",
+            llm_client=client,
+        )
+        assert len(res["actions"]) == 2
+        merged = res["actions"][0]
+        assert merged["origin"] == "user"
+        assert merged["item"] == "提交测试报告"
+        assert merged["owner"] == "张三"
+        assert merged["deadline"] == "下周五"
+        assert merged["acceptance_criteria"] == "通过评审"
+        assert merged["collaborators"] == ["李四"]
+
+        ai_only = res["actions"][1]
+        assert ai_only["origin"] == "ai"
+        assert ai_only["item"] == "准备预发环境"
+
+        # 两通道各成功一次，无重试
+        assert calls == {"ai": 1, "user": 1}
+
+    asyncio.run(_test())
+
+
+def test_extract_actions_agent_monitor_counts(tmp_path: Path):
+    """monitor 六项计数：user_input / user_output / ai_output / merged / dropped / fallback。"""
+    user_resp = {"actions": [_action("提交测试报告")]}
+    ai_resp = {
+        "actions": [
+            _action("提交测试报告", owner="张三", deadline="下周五"),
+            _action("准备预发环境", owner="李四"),
+        ],
+    }
+    client, _ = _make_dual_channel_client(ai_response=ai_resp, user_response=user_resp)
+
+    async def _test():
+        res = await extract_actions_agent(
+            transcript="会议原文...",
+            texts={"actions_text": ["提交测试报告"]},
+            user_id="u_monitor",
+            request_id="r_monitor",
+            output_path=tmp_path / "monitor" / "actions.json",
+            llm_client=client,
+        )
+        monitor = res["monitor"]
+        assert monitor["user_input_count"] == 1
+        assert monitor["user_output_count"] == 1
+        assert monitor["ai_output_count"] == 1
+        assert monitor["merged_count"] == 1
+        assert monitor["dropped_count"] == 0
+        assert monitor["user_fallback_count"] == 0
+        assert monitor["total_count"] == 2
+
+    asyncio.run(_test())
+
+
+def test_extract_actions_agent_empty_actions_text_only_ai_channel(tmp_path: Path):
+    """actions_text 为空：只调用原文通道，输出全部 origin=ai。"""
+    ai_resp = {"actions": [_action("准备预发环境", owner="李四")]}
+    client, calls = _make_dual_channel_client(ai_response=ai_resp)
+
+    async def _test():
+        res = await extract_actions_agent(
+            transcript="会议原文...",
+            texts={"actions_text": []},
+            user_id="u_ai_only",
+            request_id="r_ai_only",
+            output_path=tmp_path / "ai_only" / "actions.json",
+            llm_client=client,
+        )
+        assert calls == {"ai": 1, "user": 0}
+        assert len(res["actions"]) == 1
+        assert all(act["origin"] == "ai" for act in res["actions"])
+        monitor = res["monitor"]
+        assert monitor["user_input_count"] == 0
+        assert monitor["user_output_count"] == 0
+        assert monitor["ai_output_count"] == 1
+        assert monitor["merged_count"] == 0
+        assert monitor["user_fallback_count"] == 0
+
+    asyncio.run(_test())
+
+
+def test_extract_actions_agent_user_channel_failure_fallback(tmp_path: Path):
+    """用户通道失败（重试后仍失败）：每条输入生成兜底 user 条目，AI 条目仍输出，fallback 计数正确。"""
+    ai_resp = {"actions": [_action("组织核心链路压测", owner="张三")]}
+    client, calls = _make_dual_channel_client(
+        ai_response=ai_resp, user_error=RuntimeError("user channel down")
+    )
+    inputs = ["提交测试报告", "准备预发环境"]
+
+    async def _test():
+        res = await extract_actions_agent(
+            transcript="会议原文...",
+            texts={"actions_text": inputs},
+            user_id="u_user_fail",
+            request_id="r_user_fail",
+            output_path=tmp_path / "user_fail" / "actions.json",
+            llm_client=client,
+        )
+        # 用户通道重试一次 -> 共 2 次调用；原文通道成功 1 次
+        assert calls == {"ai": 1, "user": 2}
+
+        user_entries = [a for a in res["actions"] if a["origin"] == "user"]
+        ai_entries = [a for a in res["actions"] if a["origin"] == "ai"]
+        assert len(user_entries) == 2
+        assert [a["item"] for a in user_entries] == inputs
+        assert all(a["owner"] is None for a in user_entries)
+        assert len(ai_entries) == 1
+        assert ai_entries[0]["item"] == "组织核心链路压测"
+
+        monitor = res["monitor"]
+        assert monitor["user_fallback_count"] == 2
+        assert monitor["user_output_count"] == 2
+        assert monitor["ai_output_count"] == 1
+        assert monitor["dropped_count"] == 0
+
+    asyncio.run(_test())
+
+
+def test_extract_actions_agent_ai_channel_failure_keeps_user(tmp_path: Path):
+    """原文通道失败（重试后仍失败）：用户条目仍输出，ai_output_count=0。"""
+    user_resp = {"actions": [_action("提交测试报告")]}
+    client, calls = _make_dual_channel_client(
+        user_response=user_resp, ai_error=RuntimeError("ai channel down")
+    )
+
+    async def _test():
+        res = await extract_actions_agent(
+            transcript="会议原文...",
+            texts={"actions_text": ["提交测试报告"]},
+            user_id="u_ai_fail",
+            request_id="r_ai_fail",
+            output_path=tmp_path / "ai_fail" / "actions.json",
+            llm_client=client,
+        )
+        # 原文通道重试一次 -> 共 2 次调用；用户通道成功 1 次
+        assert calls == {"ai": 2, "user": 1}
+        assert len(res["actions"]) == 1
+        assert res["actions"][0]["origin"] == "user"
+        assert res["actions"][0]["item"] == "提交测试报告"
+        assert res["monitor"]["ai_output_count"] == 0
+        assert res["monitor"]["user_output_count"] == 1
+        assert res["monitor"]["user_fallback_count"] == 0
+
+    asyncio.run(_test())
+
+
+def test_extract_actions_agent_both_channels_failure_no_raise(tmp_path: Path):
+    """两个通道都失败：用户条目兜底输出，不抛异常，AI 输出为 0。"""
+    client, calls = _make_dual_channel_client(
+        ai_error=RuntimeError("ai down"), user_error=RuntimeError("user down")
+    )
+    inputs = ["提交测试报告", "准备预发环境"]
+
+    async def _test():
+        res = await extract_actions_agent(
+            transcript="会议原文...",
+            texts={"actions_text": inputs},
+            user_id="u_both_fail",
+            request_id="r_both_fail",
+            output_path=tmp_path / "both_fail" / "actions.json",
+            llm_client=client,
+        )
+        assert calls == {"ai": 2, "user": 2}
+        assert len(res["actions"]) == 2
+        assert all(a["origin"] == "user" for a in res["actions"])
+        assert [a["item"] for a in res["actions"]] == inputs
+        monitor = res["monitor"]
+        assert monitor["user_fallback_count"] == 2
+        assert monitor["ai_output_count"] == 0
+        assert monitor["user_output_count"] == 2
+
+    asyncio.run(_test())
+
+
+def test_extract_actions_agent_coverage_dropped_logged(tmp_path: Path, caplog):
+    """覆盖校验：用户通道输出未覆盖某条输入 -> dropped_count>0 且记录 [ACTIONS:USER:DROPPED]。"""
+    caplog.set_level(logging.INFO, logger="tasks.actions.agent")
+    inputs = ["提交测试报告", "核对年度财务报表数据"]
+    # 用户通道只覆盖第一条，第二条被丢弃
+    user_resp = {"actions": [_action("提交测试报告")]}
+    client, _ = _make_dual_channel_client(ai_response={"actions": []}, user_response=user_resp)
+
+    async def _test():
+        res = await extract_actions_agent(
+            transcript="会议原文...",
+            texts={"actions_text": inputs},
+            user_id="u_dropped",
+            request_id="r_dropped",
+            output_path=tmp_path / "dropped" / "actions.json",
+            llm_client=client,
+        )
+        assert res["monitor"]["dropped_count"] == 1
+        assert len(res["actions"]) == 1
+        assert res["actions"][0]["origin"] == "user"
+
+    asyncio.run(_test())
+
+    dropped_logs = [
+        record.getMessage()
+        for record in caplog.records
+        if "[ACTIONS:USER:DROPPED]" in record.getMessage()
+    ]
+    assert len(dropped_logs) == 1
+    assert "核对年度财务报表数据" in dropped_logs[0]
+
+
+def test_extract_actions_agent_state_a_actions_update_origin(tmp_path: Path):
+    """态 A：存在 actions_update，deadline 带 +08:00，origin 保留。"""
+    user_resp = {"actions": [_action("提交测试报告", owner=None, deadline=None)]}
+    ai_resp = {
+        "actions": [
+            _action("提交测试报告", owner="张三", deadline="明天18:00"),
+            _action("准备预发环境", owner="李四", deadline="下周五"),
+        ]
+    }
+    client, _ = _make_dual_channel_client(ai_response=ai_resp, user_response=user_resp)
+
+    async def _test():
+        res = await extract_actions_agent(
+            transcript="会议原文...",
+            meeting_start_time="2026-10-30 10:00:00",
+            texts={"actions_text": ["提交测试报告"]},
+            user_id="u_state_a",
+            request_id="r_state_a",
+            output_path=tmp_path / "state_a" / "actions.json",
+            llm_client=client,
+        )
+        assert "actions_update" in res
+        updates = res["actions_update"]
+        assert len(updates) == 2
+
+        assert updates[0]["origin"] == "user"
+        assert updates[0]["deadline"] == "2026-10-31T18:00:00+08:00"
+        assert updates[0]["deadline"].endswith("+08:00")
+
+        assert updates[1]["origin"] == "ai"
+        assert updates[1]["deadline"] == "2026-11-06T18:00:00+08:00"
+        assert updates[1]["deadline"].endswith("+08:00")
+
+    asyncio.run(_test())
+
+
+def test_extract_actions_agent_state_b_eight_fields(tmp_path: Path):
+    """态 B：无 actions_update，条目保持标准 8 字段。"""
+    ai_resp = {"actions": [_action("准备预发环境", owner="李四", deadline="下周五")]}
+    client, _ = _make_dual_channel_client(ai_response=ai_resp)
+
+    async def _test():
+        res = await extract_actions_agent(
+            transcript="会议原文...",
+            texts={},
+            user_id="u_state_b",
+            request_id="r_state_b",
+            output_path=tmp_path / "state_b" / "actions.json",
+            llm_client=client,
+        )
+        assert "actions_update" not in res
+        assert len(res["actions"]) == 1
+        assert set(res["actions"][0].keys()) == set(STANDARD_ACTION_FIELDS)
+        assert res["actions"][0]["origin"] == "ai"
 
     asyncio.run(_test())

@@ -412,26 +412,51 @@ def test_docs_user_id_path_resolution():
 
 @patch("infra.llm.client.LLMClient.chat_json")
 def test_actions_text_in_actions_agent(mock_chat_json):
-    """测试 actions_text 候选待办成功传入，并动态挂载进 Prompt."""
-    mock_chat_json.return_value = {
-        "actions": [
-            {
-                "title": "合同确认",
-                "item": "EPC需提供合同确认函",
-                "owner": "王工",
-                "deadline": None,
-                "collaborators": [],
-                "acceptance_criteria": None,
-                "dependency": None,
+    """actions_text 双通道：用户通道 + 原文通道并行。
+
+    重复条目合并为一条（origin=user，owner/deadline 由 AI 补缺），
+    AI-only 条目保留 origin=ai，monitor 计数正确。
+    """
+
+    async def _side_effect(*args, **kwargs):
+        system_prompt = kwargs.get("system_prompt", "") or ""
+        if "用户标记待办结构化专家" in system_prompt:
+            return {
+                "actions": [
+                    {
+                        "title": "合同确认",
+                        "item": "EPC需提供合同确认函",
+                        "owner": None,
+                        "deadline": None,
+                    }
+                ]
             }
-        ]
-    }
+        if "会议待办事项提取专家" in system_prompt:
+            return {
+                "actions": [
+                    {
+                        "title": "合同确认",
+                        "item": "EPC需提供合同确认函",
+                        "owner": "王工",
+                        "deadline": "下周五",
+                    },
+                    {
+                        "title": "预算审批",
+                        "item": "完成预算审批",
+                        "owner": "李四",
+                        "deadline": None,
+                    },
+                ]
+            }
+        raise AssertionError(f"unexpected system_prompt: {system_prompt[:40]!r}")
+
+    mock_chat_json.side_effect = _side_effect
 
     req_body = {
         "task": "actions",
         "texts": {
             "transcript": "张总：王工，EPC合同确认函抓紧推进一下。王工：好的收到。",
-            "actions_text": "1. EPC需提供合同确认函",
+            "actions_text": ["1. EPC需提供合同确认函"],
         },
     }
     headers = {"X-User-Id": "user_test_act_text"}
@@ -440,8 +465,141 @@ def test_actions_text_in_actions_agent(mock_chat_json):
     assert response.status_code == 200
     res = response.json()
     assert res["code"] == 0
-    assert len(res["actions"]) == 1
-    assert res["actions"][0]["title"] == "合同确认"
+    assert len(res["actions"]) == 2
+
+    merged = res["actions"][0]
+    assert merged["origin"] == "user"
+    assert merged["item"] == "EPC需提供合同确认函"
+    assert merged["owner"] == "王工"
+    assert merged["deadline"] == "下周五"
+
+    ai_only = res["actions"][1]
+    assert ai_only["origin"] == "ai"
+    assert ai_only["item"] == "完成预算审批"
+
+    monitor = res["monitor"]
+    assert monitor["user_input_count"] == 1
+    assert monitor["user_output_count"] == 1
+    assert monitor["ai_output_count"] == 1
+    assert monitor["merged_count"] == 1
+    assert monitor["dropped_count"] == 0
+    assert monitor["user_fallback_count"] == 0
+
+
+@patch("infra.llm.client.LLMClient.chat_json")
+def test_actions_text_array_contract_for_actions(mock_chat_json):
+    """API 契约：actions 任务下 actions_text 必须是字符串数组（空数组/非空数组 200，字符串 422）."""
+    mock_chat_json.return_value = {"actions": []}
+
+    # 1) actions + actions_text [] -> 200
+    resp_empty = client.post(
+        "/api/agent/v1",
+        json={
+            "task": "actions",
+            "texts": {"transcript": "会议原文...", "actions_text": []},
+        },
+        headers={"X-User-Id": "user_contract_actions_empty"},
+    )
+    assert resp_empty.status_code == 200
+
+    # 2) actions + actions_text "" -> 422（actions 下必须为数组）
+    resp_str = client.post(
+        "/api/agent/v1",
+        json={
+            "task": "actions",
+            "texts": {"transcript": "会议原文...", "actions_text": ""},
+        },
+        headers={"X-User-Id": "user_contract_actions_str"},
+    )
+    assert resp_str.status_code == 422
+
+    # 3) actions + actions_text ["a"] -> 200
+    resp_list = client.post(
+        "/api/agent/v1",
+        json={
+            "task": "actions",
+            "texts": {"transcript": "会议原文...", "actions_text": ["a"]},
+        },
+        headers={"X-User-Id": "user_contract_actions_list"},
+    )
+    assert resp_list.status_code == 200
+
+
+@patch("infra.llm.client.LLMClient.stream_text")
+def test_minutes_actions_text_empty_contract(mock_stream):
+    """API 契约：minutes 任务下 actions_text 缺失/空串/空数组均 200."""
+    async def _mock_stream_tokens(*args, **kwargs):
+        yield "# 全文摘要\n内容。"
+
+    mock_stream.side_effect = _mock_stream_tokens
+
+    headers = {"X-User-Id": "user_contract_minutes_empty"}
+    common_extra = {"template": "general_minutes"}
+
+    # 缺失
+    resp_missing = client.post(
+        "/api/agent/v1",
+        json={
+            "task": "minutes",
+            "texts": {"transcript": "会议原文..."},
+            "extra": common_extra,
+        },
+        headers=headers,
+    )
+    assert resp_missing.status_code == 200
+
+    # 空串
+    resp_empty_str = client.post(
+        "/api/agent/v1",
+        json={
+            "task": "minutes",
+            "texts": {"transcript": "会议原文...", "actions_text": ""},
+            "extra": common_extra,
+        },
+        headers=headers,
+    )
+    assert resp_empty_str.status_code == 200
+
+    # 空数组
+    resp_empty_list = client.post(
+        "/api/agent/v1",
+        json={
+            "task": "minutes",
+            "texts": {"transcript": "会议原文...", "actions_text": []},
+            "extra": common_extra,
+        },
+        headers=headers,
+    )
+    assert resp_empty_list.status_code == 200
+
+
+def test_minutes_actions_text_nonempty_contract():
+    """API 契约：minutes 任务下 actions_text 非空字符串/非空数组均 422."""
+    common_extra = {"template": "general_minutes"}
+
+    # 非空字符串
+    resp_str = client.post(
+        "/api/agent/v1",
+        json={
+            "task": "minutes",
+            "texts": {"transcript": "会议原文...", "actions_text": "有内容"},
+            "extra": common_extra,
+        },
+        headers={"X-User-Id": "user_contract_minutes_bad_str"},
+    )
+    assert resp_str.status_code == 422
+
+    # 非空数组
+    resp_list = client.post(
+        "/api/agent/v1",
+        json={
+            "task": "minutes",
+            "texts": {"transcript": "会议原文...", "actions_text": ["有内容"]},
+            "extra": common_extra,
+        },
+        headers={"X-User-Id": "user_contract_minutes_bad_list"},
+    )
+    assert resp_list.status_code == 422
 
 
 def test_agenda_plan_schema_strict_validation():

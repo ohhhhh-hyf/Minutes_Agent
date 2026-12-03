@@ -15,7 +15,7 @@ from typing import Any, Optional, Union
 from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 from infra.calendar.tool import MeetingTimeFormatError
 from infra.telemetry import setup_logging, unify_uvicorn_loggers
@@ -198,9 +198,9 @@ class TaskRequest(BaseModel):
     memory_link: Optional[str] = Field(
         default=None, description="记忆链接通道（如 '技术架构周会'，用于触发跨场次长期记忆追踪，不传则不开启记忆）"
     )
-    texts: dict[str, str] = Field(
+    texts: dict[str, str | list[str]] = Field(
         default_factory=dict,
-        description="文本内容容器，固定包含: transcript, keypoints, notes, vision_info, actions_text",
+        description="文本内容容器：transcript/keypoints/notes/vision_info 为字符串；actions_text 在 actions 任务下为字符串数组，minutes 任务下必须为空",
     )
     docs: list[str] = Field(
         default_factory=list,
@@ -221,11 +221,43 @@ class TaskRequest(BaseModel):
 
     @field_validator("texts")
     @classmethod
-    def _check_text_keys(cls, value: dict) -> dict:
+    def _check_text_keys(cls, value: dict, info: ValidationInfo) -> dict:
         unknown = sorted(set(value or {}) - set(TEXT_KEYS))
         if unknown:
             raise ValueError(f"texts 只支持 {TEXT_KEYS}，收到未知 key：{unknown}")
-        return {k: str(v) for k, v in (value or {}).items() if v is not None}
+
+        task = str(info.data.get("task") or "minutes").strip().lower()
+        cleaned: dict[str, str | list[str]] = {}
+        for key, raw in (value or {}).items():
+            if raw is None:
+                continue
+            if key == "actions_text":
+                if task == "actions":
+                    if not isinstance(raw, list) or not all(
+                        isinstance(x, str) and x.strip() for x in raw
+                    ):
+                        raise ValueError(
+                            "task=actions 时 texts.actions_text 必须是非空字符串组成的数组"
+                        )
+                    cleaned[key] = [x.strip() for x in raw]
+                else:
+                    if isinstance(raw, str):
+                        if raw.strip():
+                            raise ValueError("task=minutes 时 texts.actions_text 必须为空")
+                        cleaned[key] = ""
+                    elif isinstance(raw, list):
+                        if raw:
+                            raise ValueError("task=minutes 时 texts.actions_text 必须为空")
+                        cleaned[key] = []
+                    else:
+                        raise ValueError("task=minutes 时 texts.actions_text 必须为空")
+                continue
+
+            if not isinstance(raw, str):
+                raise ValueError(f"texts.{key} 必须是字符串")
+            cleaned[key] = raw
+
+        return cleaned
 
 
 def _resolve_ids(

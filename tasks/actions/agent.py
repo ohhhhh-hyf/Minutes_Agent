@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -16,7 +17,9 @@ from infra.calendar import enrich_actions_deadlines
 from infra.calendar.llm import CalendarLLM
 from infra.calendar.tool import normalize_meeting_start
 from infra.llm.client import LLMClient
-from tasks.actions.prompts import build_actions_system_prompt
+from tasks.actions.coverage import CoverageResult, check_user_coverage
+from tasks.actions.merge import merge_user_ai
+from tasks.actions.prompts import AI_ACTIONS_SYSTEM_PROMPT, USER_ACTIONS_SYSTEM_PROMPT
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +33,7 @@ STANDARD_ACTION_FIELDS = (
     "collaborators",
     "acceptance_criteria",
     "dependency",
+    "origin",
 )
 
 
@@ -44,44 +48,137 @@ def _format_aux_item(data: Any) -> str:
     return str(data).strip()
 
 
-def build_actions_user_message(transcript: str, texts: dict[str, Any] | None = None) -> str:
-    """装配待办提取的 User Message。"""
+_ALLOWED_TEXT_KEYS = {"transcript", "actions_text", "keypoints", "notes", "vision_info"}
+
+
+def _validate_texts_keys(texts: dict[str, Any] | None) -> dict[str, Any]:
+    """校验 texts 仅包含受支持的 key。"""
+    if not texts:
+        return {}
+    if not isinstance(texts, dict):
+        raise ValueError("texts 必须是字典")
+    unknown = set(texts.keys()) - _ALLOWED_TEXT_KEYS
+    if unknown:
+        raise ValueError(
+            f"texts 仅支持 {sorted(_ALLOWED_TEXT_KEYS)}，禁止使用废弃别名: {sorted(unknown)}"
+        )
+    return texts
+
+
+def build_ai_actions_message(transcript: str, texts: dict[str, Any] | None = None) -> str:
+    """原文通道 User Message：transcript + keypoints/notes/vision，排除 actions_text。"""
+    data = _validate_texts_keys(texts)
     parts: list[str] = [f"【会议原文】\n{transcript.strip()}"]
-    if texts and isinstance(texts, dict):
-        allowed_keys = {"transcript", "actions_text", "keypoints", "notes", "vision_info"}
-        unknown = set(texts.keys()) - allowed_keys
-        if unknown:
-            raise ValueError(f"texts 仅支持 {sorted(allowed_keys)}，禁止使用废弃别名: {sorted(unknown)}")
-        if act_text := _format_aux_item(texts.get("actions_text")):
-            parts.append(f"【用户标记待办原文】\n{act_text}")
-        if kp := _format_aux_item(texts.get("keypoints")):
-            parts.append(f"【用户核心关键点】\n{kp}")
-        if notes := _format_aux_item(texts.get("notes")):
-            parts.append(f"【用户划线原话与笔记】\n{notes}")
-        if vision := _format_aux_item(texts.get("vision_info")):
-            parts.append(f"【视觉信息参考(OCR)】\n{vision}")
+    if kp := _format_aux_item(data.get("keypoints")):
+        parts.append(f"【用户核心关键点】\n{kp}")
+    if notes := _format_aux_item(data.get("notes")):
+        parts.append(f"【用户划线原话与笔记】\n{notes}")
+    if vision := _format_aux_item(data.get("vision_info")):
+        parts.append(f"【视觉信息参考(OCR)】\n{vision}")
     return "\n\n".join(parts)
 
 
-def normalize_action_item(raw: dict[str, Any]) -> dict[str, Any] | None:
-    """标准化单个待办字段，剔除不满足准入门槛（如无责任人）的项。"""
+def build_user_actions_message(actions_text: list[str]) -> str:
+    """用户通道 User Message：直接传数组，不编号。"""
+    if not isinstance(actions_text, list) or not all(
+        isinstance(x, str) and x.strip() for x in actions_text
+    ):
+        raise ValueError("actions_text 必须是非空字符串组成的数组")
+    payload = [x.strip() for x in actions_text]
+    return "【用户标记待办原文】\n" + json.dumps(payload, ensure_ascii=False)
+
+
+def _parse_actions_response(res: Any) -> list[dict[str, Any]]:
+    """解析 LLM 返回的 actions 数组；非法结构抛错以触发重试。"""
+    if isinstance(res, dict):
+        actions = res.get("actions")
+        if actions is None:
+            return []
+        if not isinstance(actions, list):
+            raise ValueError("LLM 返回的 actions 必须是数组")
+        return [item for item in actions if isinstance(item, dict)]
+    if isinstance(res, list):
+        return [item for item in res if isinstance(item, dict)]
+    raise ValueError(f"LLM 返回类型非法：{type(res)}")
+
+
+async def _chat_actions_with_retry(
+    client: LLMClient,
+    system_prompt: str,
+    user_message: str,
+    channel: str,
+) -> list[dict[str, Any]]:
+    """单通道调用：失败或解析失败时重试一次。"""
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            res = await client.chat_json(
+                system_prompt=system_prompt,
+                user_prompt=user_message,
+                temperature=0.0,
+                max_tokens=4096,
+            )
+            return _parse_actions_response(res)
+        except Exception as exc:
+            last_exc = exc
+            logger.warning(
+                "[ACTIONS:LLM:RETRY] channel=%s attempt=%d err=%s",
+                channel,
+                attempt + 1,
+                exc,
+            )
+    assert last_exc is not None
+    raise last_exc
+
+
+def normalize_action_item(
+    raw: dict[str, Any], origin: str = "ai"
+) -> dict[str, Any] | None:
+    """标准化单个待办字段。
+
+    - origin="ai"：保持严格准入，owner 必须非空；
+    - origin="user"：放宽 owner 必填，至少保留 title/item。
+    """
     if not isinstance(raw, dict):
         return None
 
+    origin_val = str(origin or "ai").strip().lower()
+    if origin_val not in ("user", "ai"):
+        raise ValueError(f"origin 仅支持 'user' 或 'ai'，收到：{origin!r}")
+
     item_text = str(raw.get("item") or "").strip()
-    owner = raw.get("owner")
-    owner_str = str(owner).strip() if owner is not None else ""
-
-    # 准入门槛：责任人和事项正文必须有效
-    if not item_text or not owner_str or owner_str.lower() in ("null", "none", "未指定", "待定"):
-        return None
-
     title = str(raw.get("title") or "").strip()
-    if not title:
+
+    if origin_val == "user":
+        if not item_text and title:
+            item_text = title
+        if not title and item_text:
+            title = item_text[:12]
+    elif not title and item_text:
         title = item_text[:12]
 
+    owner = raw.get("owner")
+    owner_str = str(owner).strip() if owner is not None else ""
+    owner_missing = (not owner_str) or owner_str.lower() in (
+        "null",
+        "none",
+        "未指定",
+        "待定",
+    )
+
+    # 准入门槛
+    if not item_text:
+        return None
+    if origin_val == "ai" and owner_missing:
+        return None
+
     deadline = raw.get("deadline")
-    deadline_val = str(deadline).strip() if deadline is not None and str(deadline).strip().lower() not in ("null", "none") else None
+    deadline_val = (
+        str(deadline).strip()
+        if deadline is not None
+        and str(deadline).strip().lower() not in ("null", "none")
+        else None
+    )
 
     collabs = raw.get("collaborators")
     if isinstance(collabs, list):
@@ -92,20 +189,50 @@ def normalize_action_item(raw: dict[str, Any]) -> dict[str, Any] | None:
         collaborators = []
 
     acc = raw.get("acceptance_criteria")
-    acceptance_criteria = str(acc).strip() if acc is not None and str(acc).strip().lower() not in ("null", "none") else None
+    acceptance_criteria = (
+        str(acc).strip()
+        if acc is not None and str(acc).strip().lower() not in ("null", "none")
+        else None
+    )
 
     dep = raw.get("dependency")
-    dependency = str(dep).strip() if dep is not None and str(dep).strip().lower() not in ("null", "none") else None
+    dependency = (
+        str(dep).strip()
+        if dep is not None and str(dep).strip().lower() not in ("null", "none")
+        else None
+    )
 
     return {
         "title": title,
         "item": item_text,
-        "owner": owner_str,
+        "owner": None if owner_missing else owner_str,
         "deadline": deadline_val,
         "collaborators": collaborators,
         "acceptance_criteria": acceptance_criteria,
         "dependency": dependency,
+        "origin": origin_val,
     }
+
+
+def _fallback_user_actions(actions_text: list[str]) -> list[dict[str, Any]]:
+    """用户通道失败时，按输入逐条生成最小兜底待办。"""
+    fallback: list[dict[str, Any]] = []
+    for text in actions_text:
+        norm = normalize_action_item(
+            {
+                "title": text[:12],
+                "item": text,
+                "owner": None,
+                "deadline": None,
+                "collaborators": [],
+                "acceptance_criteria": None,
+                "dependency": None,
+            },
+            origin="user",
+        )
+        if norm is not None:
+            fallback.append(norm)
+    return fallback
 
 
 async def extract_actions_agent(
@@ -147,6 +274,15 @@ async def extract_actions_agent(
     client = llm_client or LLMClient()
     extra_params = extra or {}
 
+    actions_text: list[str] = []
+    if texts and "actions_text" in texts:
+        raw_actions_text = texts["actions_text"]
+        if not isinstance(raw_actions_text, list) or not all(
+            isinstance(x, str) and x.strip() for x in raw_actions_text
+        ):
+            raise ValueError("actions_text 必须是非空字符串组成的数组")
+        actions_text = [x.strip() for x in raw_actions_text]
+
     # 1. 判定双态触发条件：是否提供了有效会议起始时间
     raw_start_time = (
         meeting_start_time.strip()
@@ -157,36 +293,80 @@ async def extract_actions_agent(
     start_time_val = normalize_meeting_start(raw_start_time)
     has_time = bool(start_time_val)
 
-    # 2. 组装输入与 Prompt
-    user_message = build_actions_user_message(transcript=transcript, texts=texts)
-    system_prompt = build_actions_system_prompt(user_message)
+    # 2. 组装两个通道的输入与 Prompt
+    ai_message = build_ai_actions_message(transcript=transcript, texts=texts)
+    user_message = build_user_actions_message(actions_text) if actions_text else ""
 
-    # 3. 调用 LLMClient 提取初始 7 字段 JSON
-    raw_actions_list: list[dict[str, Any]] = []
-    try:
-        res = await client.chat_json(
-            system_prompt=system_prompt,
-            user_prompt=user_message,
-            temperature=0.0,
-            max_tokens=4096,
+    # 3. 双通道并行抽取；任一通道失败不影响另一通道
+    async def _run_ai() -> list[dict[str, Any]]:
+        return await _chat_actions_with_retry(
+            client, AI_ACTIONS_SYSTEM_PROMPT, ai_message, "ai"
         )
-        if isinstance(res, dict):
-            raw_actions_list = res.get("actions") or []
-        elif isinstance(res, list):
-            raw_actions_list = res
-    except Exception as exc:
-        logger.error(f"[ActionsAgent] LLM 提取待办异常: {exc}", exc_info=True)
-        raw_actions_list = []
 
-    # 4. 规范化与准入门槛过滤
-    normalized_actions: list[dict[str, Any]] = []
-    for item in raw_actions_list:
-        norm = normalize_action_item(item)
-        if norm is not None:
-            normalized_actions.append(norm)
+    async def _run_user() -> list[dict[str, Any]]:
+        return await _chat_actions_with_retry(
+            client, USER_ACTIONS_SYSTEM_PROMPT, user_message, "user"
+        )
 
-    # 5. 双态分支执行
-    payload: dict[str, Any] = {}
+    if actions_text:
+        ai_result, user_result = await asyncio.gather(
+            _run_ai(), _run_user(), return_exceptions=True
+        )
+    else:
+        ai_result = (await asyncio.gather(_run_ai(), return_exceptions=True))[0]
+        user_result = []
+
+    user_fallback_count = 0
+    if isinstance(ai_result, Exception):
+        logger.error("[ACTIONS:AI:ERROR] %s", ai_result)
+        ai_raw: list[dict[str, Any]] = []
+    else:
+        ai_raw = ai_result
+
+    if actions_text:
+        if isinstance(user_result, Exception):
+            logger.error("[ACTIONS:USER:ERROR] %s", user_result)
+            user_actions = _fallback_user_actions(actions_text)
+            user_fallback_count = len(user_actions)
+        else:
+            user_actions = [
+                norm
+                for item in user_result
+                if (norm := normalize_action_item(item, origin="user")) is not None
+            ]
+    else:
+        user_actions = []
+
+    ai_actions = [
+        norm
+        for item in ai_raw
+        if (norm := normalize_action_item(item, origin="ai")) is not None
+    ]
+
+    # 4. 用户通道覆盖校验（只审计，不修复）
+    if actions_text:
+        coverage = check_user_coverage(actions_text, user_actions)
+        logger.info(
+            "[ACTIONS:USER:COVERAGE] covered=%s dropped=%s",
+            coverage.covered,
+            coverage.dropped,
+        )
+        for idx in coverage.dropped:
+            logger.info(
+                "[ACTIONS:USER:DROPPED] index=%d text=%r", idx, actions_text[idx]
+            )
+    else:
+        coverage = CoverageResult()
+
+    # 5. 用户 vs AI 保守去重；异常时降级为不去重
+    try:
+        merged_actions = merge_user_ai(user_actions, ai_actions)
+    except Exception as dedupe_err:
+        logger.warning("[ACTIONS:DEDUPE:FALLBACK] %s", dedupe_err, exc_info=True)
+        merged_actions = [dict(action, origin="user") for action in user_actions]
+        merged_actions.extend(dict(action, origin="ai") for action in ai_actions)
+
+    # 6. 双态分支执行
     enriched_actions: list[dict[str, Any]] | None = None
 
     if has_time:
@@ -194,7 +374,7 @@ async def extract_actions_agent(
         try:
             cal_client = CalendarLLM(client)
             enriched_actions = await enrich_actions_deadlines(
-                actions=normalized_actions,
+                actions=merged_actions,
                 meeting_start_time=start_time_val,
                 client=cal_client,
                 use_fast_path=True,
@@ -203,25 +383,20 @@ async def extract_actions_agent(
             logger.warning(f"[ActionsAgent] Calendar 回填异常: {cal_err}", exc_info=True)
             # 兜底降级
             enriched_actions = []
-            for act in normalized_actions:
+            for act in merged_actions:
                 item_copy = dict(act)
                 item_copy["deadline_raw"] = act.get("deadline")
                 item_copy["deadline_display"] = act.get("deadline")
                 item_copy["deadline"] = None
                 enriched_actions.append(item_copy)
-
-        payload = {
-            "actions": normalized_actions,
-            "actions_update": enriched_actions,
-        }
     else:
         # 态 B：未传时间，完全跳过 Calendar（0ms 开销）
         logger.info("[ACTIONS:STATE] mode=without_time skip_calendar=true")
 
-    target_actions = enriched_actions if (has_time and enriched_actions is not None) else normalized_actions
+    target_actions = enriched_actions if (has_time and enriched_actions is not None) else merged_actions
     target_file_name = "actions_update.json" if (has_time and enriched_actions is not None) else "actions.json"
 
-    # 6. 用户级隔离落盘（完全剥离 actions 字典外壳，落盘纯平铺 JSON 数组）
+    # 7. 用户级隔离落盘（纯平铺 JSON 数组）
     if output_path:
         target_path = Path(output_path)
         target_dir = target_path.parent
@@ -232,7 +407,10 @@ async def extract_actions_agent(
     target_dir.mkdir(parents=True, exist_ok=True)
     actions_file = target_dir / "actions.json"
     try:
-        actions_file.write_text(json.dumps(normalized_actions, ensure_ascii=False, indent=2), encoding="utf-8")
+        actions_file.write_text(
+            json.dumps(merged_actions, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
         logger.info(f"[ARTIFACT:SAVE] type=actions path={actions_file}")
     except Exception as io_err:
         logger.warning(f"[ARTIFACT:SAVE:ERROR] type=actions path={actions_file} err={io_err}")
@@ -240,14 +418,31 @@ async def extract_actions_agent(
     if has_time and enriched_actions is not None:
         actions_update_file = target_dir / "actions_update.json"
         try:
-            actions_update_file.write_text(json.dumps(enriched_actions, ensure_ascii=False, indent=2), encoding="utf-8")
+            actions_update_file.write_text(
+                json.dumps(enriched_actions, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
             logger.info(f"[ARTIFACT:SAVE] type=actions_update path={actions_update_file}")
         except Exception as io_err:
-            logger.warning(f"[ARTIFACT:SAVE:ERROR] type=actions_update path={actions_update_file} err={io_err}")
+            logger.warning(
+                f"[ARTIFACT:SAVE:ERROR] type=actions_update path={actions_update_file} err={io_err}"
+            )
 
     cost_time = round(time.perf_counter() - start_time, 2)
+    user_output_count = sum(1 for act in merged_actions if act.get("origin") == "user")
+    ai_output_count = sum(1 for act in merged_actions if act.get("origin") == "ai")
+    merged_count = max(0, len(user_actions) + len(ai_actions) - len(merged_actions))
     logger.info(
-        f"[ACTIONS:DONE] req_id={req_id} count={len(normalized_actions)} "
+        "[ACTIONS:COUNTS] user_input=%d user_output=%d ai_output=%d merged=%d dropped=%d fallback=%d",
+        len(actions_text),
+        user_output_count,
+        ai_output_count,
+        merged_count,
+        len(coverage.dropped),
+        user_fallback_count,
+    )
+    logger.info(
+        f"[ACTIONS:DONE] req_id={req_id} count={len(merged_actions)} "
         f"calendar={has_time} dur={cost_time:.2f}s file={target_file_name}"
     )
 
@@ -266,11 +461,17 @@ async def extract_actions_agent(
             "text": target_actions,
             "file_name": target_file_name,
         },
-        "actions": normalized_actions,
+        "actions": merged_actions,
         "monitor": {
             "cost_time": cost_time,
-            "total_count": len(normalized_actions),
+            "total_count": len(merged_actions),
             "calendar_executed": has_time,
+            "user_input_count": len(actions_text),
+            "user_output_count": user_output_count,
+            "ai_output_count": ai_output_count,
+            "merged_count": merged_count,
+            "dropped_count": len(coverage.dropped),
+            "user_fallback_count": user_fallback_count,
         },
     }
     if has_time and enriched_actions is not None:

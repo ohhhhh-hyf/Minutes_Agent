@@ -1,0 +1,177 @@
+[
+  {
+    "title": "扩充数据集",
+    "item": "增加数据集数据量",
+    "owner": null,
+    "deadline": "2026-11-15T18:00:00+08:00",
+    "collaborators": [],
+    "acceptance_criteria": null,
+    "dependency": null,
+    "origin": "user",
+    "deadline_raw": "这周",
+    "deadline_display": "2026/11/15"
+  },
+  {
+    "title": "修改脚本增加数据",
+    "item": "修改脚本，让更多数据写入",
+    "owner": null,
+    "deadline": null,
+    "collaborators": [],
+    "acceptance_criteria": null,
+    "dependency": null,
+    "origin": "user",
+    "deadline_raw": null,
+    "deadline_display": null
+  },
+  {
+    "title": "中间结果可视化",
+    "item": "基于已保存的中间结果做可视化",
+    "owner": null,
+    "deadline": null,
+    "collaborators": [],
+    "acceptance_criteria": null,
+    "dependency": "已有中间结果保存",
+    "origin": "user",
+    "deadline_raw": "到时候",
+    "deadline_display": "到时候"
+  },
+  {
+    "title": "千问VL测试",
+    "item": "先做千问VL测试，测试无问题后放到指定位置供嘉旭查看",
+    "owner": null,
+    "deadline": null,
+    "collaborators": [
+      "嘉旭"
+    ],
+    "acceptance_criteria": "测试做完且没啥问题",
+    "dependency": null,
+    "origin": "user",
+    "deadline_raw": null,
+    "deadline_display": null
+  },
+  {
+    "title": "传输测试文件",
+    "item": "将文件直接传给家属并传我一份，然后开始测试",
+    "owner": null,
+    "deadline": null,
+    "collaborators": [
+      "家属"
+    ],
+    "acceptance_criteria": null,
+    "dependency": null,
+    "origin": "user",
+    "deadline_raw": null,
+    "deadline_display": null
+  },
+  {
+    "title": "测试与打分分工",
+    "item": "先进行测试，最后打分并分工",
+    "owner": null,
+    "deadline": null,
+    "collaborators": [],
+    "acceptance_criteria": null,
+    "dependency": null,
+    "origin": "user",
+    "deadline_raw": null,
+    "deadline_display": null
+  },
+  {
+    "title": "扩大训练数据量",
+    "item": "修改数据生成脚本，增加训练数据量后重新训练并评估效果",
+    "owner": "发言者1",
+    "deadline": null,
+    "collaborators": [],
+    "acceptance_criteria": null,
+    "dependency": null,
+    "origin": "ai",
+    "deadline_raw": null,
+    "deadline_display": null
+  },
+  {
+    "title": "长思维链token匹配可视化",
+    "item": "利用已保存的中间结果，对长思维链上按重要性选取的token在原文中的状态做匹配与可视化分析",
+    "owner": "发言者1",
+    "deadline": "2026-11-15T18:00:00+08:00",
+    "collaborators": [],
+    "acceptance_criteria": "产出可视化结果，用于判断选取token状态是否与短思维链时一致",
+    "dependency": null,
+    "origin": "ai",
+    "deadline_raw": "这周",
+    "deadline_display": "2026/11/15"
+  },
+  {
+    "title": "实现streaming LM头部保留实验",
+    "item": "部署streaming LM论文代码，在相同数据集上跑保留头部token的滑动窗口方案，验证其对答案的影响",
+    "owner": "发言者3",
+    "deadline": null,
+    "collaborators": [],
+    "acceptance_criteria": "得到控制sliding window是否保留头部对答案影响的结果",
+    "dependency": null,
+    "origin": "ai",
+    "deadline_raw": null,
+    "deadline_display": null
+  },
+  {
+    "title": "语言类多选题场景测试",
+    "item": "在类似MMMU的语言类多选题场景下测试majority voting效果",
+    "owner": "发言者3",
+    "deadline": null,
+    "collaborators": [],
+    "acceptance_criteria": null,
+    "dependency": null,
+    "origin": "ai",
+    "deadline_raw": null,
+    "deadline_display": null
+  },
+  {
+    "title": "budget forcing与majority voting对比",
+    "item": "在相同token预算下对比budget forcing与majority voting（串行与并行）的效果收益",
+    "owner": "发言者3",
+    "deadline": null,
+    "collaborators": [],
+    "acceptance_criteria": "给出同token预算下两者效果收益对比结论",
+    "dependency": null,
+    "origin": "ai",
+    "deadline_raw": null,
+    "deadline_display": null
+  },
+  {
+    "title": "更换图表理解题目",
+    "item": "替换第10张图中过难的图表理解题目，换用更简单的图表或先用更大模型验证难度",
+    "owner": "发言者5",
+    "deadline": null,
+    "collaborators": [],
+    "acceptance_criteria": null,
+    "dependency": null,
+    "origin": "ai",
+    "deadline_raw": null,
+    "deadline_display": null
+  },
+  {
+    "title": "千问VL基线测试",
+    "item": "以千问VL max作为基线，测试benchmark题目能否答对，据此调整题目难度范畴",
+    "owner": "发言者5",
+    "deadline": null,
+    "collaborators": [],
+    "acceptance_criteria": "完成基线测试并识别答不对的题目",
+    "dependency": null,
+    "origin": "ai",
+    "deadline_raw": null,
+    "deadline_display": null
+  },
+  {
+    "title": "benchmark分发与开测",
+    "item": "将benchmark测试集传给嘉旭和发言者2，并开始对千问系列模型（如72、32等）进行测试打分",
+    "owner": "发言者5",
+    "deadline": null,
+    "collaborators": [
+      "嘉旭",
+      "发言者2"
+    ],
+    "acceptance_criteria": "测试集完成分发并启动测试",
+    "dependency": "千问VL基线测试完成且无问题",
+    "origin": "ai",
+    "deadline_raw": null,
+    "deadline_display": null
+  }
+]
