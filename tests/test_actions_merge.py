@@ -243,3 +243,131 @@ def test_match_threshold_env_valid_applied(monkeypatch):
     finally:
         monkeypatch.delenv(MATCH_THRESHOLD_ENV, raising=False)
         importlib.reload(merge_module)
+
+
+
+def test_merge_user_ai_async_semantic_pairing_and_field_fusion():
+    """语义不同字面但同一待办时，轻量 LLM 下标配对成功并走确定性字段融合。"""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+
+    from tasks.actions.dedupe import merge_user_ai_async
+
+    user_actions = [
+        {
+            "title": "跟进老王报价",
+            "item": "找老王确认下那边的报价单",
+            "owner": "张三",
+            "deadline": "周五",
+            "collaborators": ["王五"],
+            "acceptance_criteria": None,
+            "dependency": None,
+        }
+    ]
+    ai_actions = [
+        {
+            "title": "完成商务报价审批",
+            "item": "推进客户商务报价审批并回传合同",
+            "owner": "张三、李四",
+            "deadline": "本周五下班前",
+            "collaborators": ["李四"],
+            "acceptance_criteria": "审批通过",
+            "dependency": "法务审核",
+        }
+    ]
+
+    mock_client = MagicMock()
+    mock_client.chat_json = AsyncMock(return_value={"pairs": [[0, 0]]})
+
+    result = asyncio.run(merge_user_ai_async(user_actions, ai_actions, llm_client=mock_client))
+    assert len(result) == 1
+    assert result[0]["origin"] == "user"
+    assert result[0]["title"] == "跟进老王报价"
+    assert result[0]["owner"] == "张三、李四"
+    assert result[0]["deadline"] == "本周五下班前"
+    assert result[0]["collaborators"] == ["王五", "李四"]
+    assert result[0]["acceptance_criteria"] == "审批通过"
+    assert result[0]["dependency"] == "法务审核"
+    mock_client.chat_json.assert_awaited_once()
+
+
+def test_merge_user_ai_async_skips_llm_when_stage1_exhausted():
+    """Stage 1 精确匹配已消耗完任一侧剩余条目时，跳过 LLM 调用（0 次调用）。"""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+
+    from tasks.actions.dedupe import merge_user_ai_async
+
+    mock_client = MagicMock()
+    mock_client.chat_json = AsyncMock(return_value={"pairs": []})
+
+    result = asyncio.run(
+        merge_user_ai_async(
+            [{"title": "提交测试报告", "item": "提交测试报告", "owner": "张三"}],
+            [
+                {"title": "提交测试报告", "item": "提交测试报告", "owner": "张三"},
+                {"title": "准备预发环境", "item": "准备预发环境", "owner": "李四"},
+            ],
+            llm_client=mock_client,
+        )
+    )
+    assert len(result) == 2
+    mock_client.chat_json.assert_not_called()
+
+
+def test_merge_user_ai_async_rejects_invalid_and_conflicting_pairs():
+    """Python 确定性校验拦截越界下标、布尔值、重复下标及 owner/deadline 冲突配对。"""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+
+    from tasks.actions.dedupe import merge_user_ai_async
+
+    user_actions = [
+        {"title": "任务A", "item": "任务A", "owner": "张三", "deadline": "周三"},
+        {"title": "任务B", "item": "任务B", "owner": "张三", "deadline": "周三"},
+    ]
+    ai_actions = [
+        {"title": "AI任务1", "item": "AI任务1", "owner": "李四", "deadline": "周三"},
+        {"title": "AI任务2", "item": "AI任务2", "owner": "张三", "deadline": "周五"},
+        {"title": "AI任务3", "item": "AI任务3", "owner": "张三", "deadline": "周三"},
+    ]
+
+    mock_client = MagicMock()
+    mock_client.chat_json = AsyncMock(
+        return_value={
+            "pairs": [
+                [0, 0],       # owner 冲突
+                [0, 1],       # deadline 冲突
+                [99, 0],      # 越界
+                [True, 2],    # 布尔值非法
+                [1, 2],       # 合法
+                [1, 2],       # 重复下标
+            ]
+        }
+    )
+
+    result = asyncio.run(merge_user_ai_async(user_actions, ai_actions, llm_client=mock_client))
+    # 仅 [1, 2] 合并成功，剩余 1 user + 2 ai + 1 merged = 4 条
+    assert len(result) == 4
+    assert [r["origin"] for r in result] == ["user", "user", "ai", "ai"]
+
+
+def test_merge_user_ai_async_falls_back_to_fuzzy_on_llm_error():
+    """LLM 配对异常时无感降级回 Stage 2 规则模糊匹配。"""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+
+    from tasks.actions.dedupe import merge_user_ai_async
+
+    mock_client = MagicMock()
+    mock_client.chat_json = AsyncMock(side_effect=RuntimeError("timeout"))
+
+    result = asyncio.run(
+        merge_user_ai_async(
+            [{"title": "准备预发环境", "item": "准备预发环境", "owner": "李四"}],
+            [{"title": "准备预发测试环境", "item": "准备预发测试环境", "owner": "李四"}],
+            llm_client=mock_client,
+        )
+    )
+    assert len(result) == 1
+    assert result[0]["origin"] == "user"

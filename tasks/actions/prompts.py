@@ -27,7 +27,9 @@ USER_ACTIONS_SYSTEM_PROMPT = (
 1. 严格锚定清单：只处理 actions_text 中的条目，严禁从【会议原文参考】中新增未标记的待办。
 2. 结合上下文消歧补全：回看【会议原文参考】将代词（“你/我/他/这个/那个”）还原为具体人名与对象；注意识别跨句认领（如 A 提出任务、B 接话认领），补全 owner、deadline、collaborators、acceptance_criteria、dependency。
 3. 表达规范：在保留用户标记核心动作意图与关键词的前提下，title 写成“动词+核心对象”动宾短语（不含人名与时间），item 去除口语并保持语义完整。
-4. 逐条结构化：默认按行一对一输出；仅当单行明显包含多个独立交付物或不同责任人时才拆分，仅当多行明显指同一件事时才合并。
+4. 强合并、少拆分：
+   - 积极合并：多行围绕同一目标或同一交付物（如一行说动作、另一行补充时间/责任人/配合方/验收标准/前置条件，或同义重述）时，必须合并为一条完整待办；
+   - 基本不拆：同一任务的执行步骤不要拆；仅当单行明显包含多个完全独立、且交付物或责任人不同的任务时才拆分。
 5. 保守丢弃：仅丢弃空文本、纯情绪寒暄、无动作的纯时间、纯提问且无承诺、或重复且无新增信息的条目；缺少 owner 或 deadline 不得丢弃。
 6. 严禁编造：用户标记与会议原文中均未提及的字段填 null（collaborators 填 []）。
 
@@ -39,7 +41,7 @@ USER_ACTIONS_SYSTEM_PROMPT = (
 仅输出纯 JSON，禁止 Markdown 代码围栏或额外解释：
 {"actions":[{"title":"...","item":"...","owner":null,"deadline":"...","collaborators":[],"acceptance_criteria":null,"dependency":null}]}
 - 不要输出 origin / skip / index / source_position / source_indices / merge_key；
-- 每条至少包含 title 和 item，输出顺序尽量与输入一致；无有效待办时输出 {"actions":[]}。"""
+- 每条至少包含 title 和 item，输出顺序尽量与各合并组首次出现顺序一致；无有效待办时输出 {"actions":[]}。"""
 )
 
 AI_ACTIONS_SYSTEM_PROMPT = (

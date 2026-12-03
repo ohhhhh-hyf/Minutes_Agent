@@ -20,7 +20,7 @@ from infra.calendar.llm import CalendarLLM
 from infra.calendar.tool import normalize_meeting_start
 from infra.llm.client import LLMClient
 from tasks.actions.coverage import CoverageResult, check_user_coverage
-from tasks.actions.merge import merge_user_ai
+from tasks.actions.dedupe import merge_user_ai_async
 from tasks.actions.prompts import AI_ACTIONS_SYSTEM_PROMPT, USER_ACTIONS_SYSTEM_PROMPT
 
 logger = logging.getLogger(__name__)
@@ -504,9 +504,11 @@ async def extract_actions_agent(
     else:
         coverage = CoverageResult()
 
-    # 5. 用户 vs AI 保守去重；异常时降级为不去重
+    # 5. 用户 vs AI 语义去重（Stage 1 精确 -> 轻量 LLM 下标配对 -> 异常降级规则模糊）
     try:
-        merged_actions = merge_user_ai(user_actions, ai_actions)
+        merged_actions = await merge_user_ai_async(
+            user_actions, ai_actions, llm_client=client
+        )
     except Exception as dedupe_err:
         logger.warning("[ACTIONS:DEDUPE:FALLBACK] %s", dedupe_err, exc_info=True)
         merged_actions = [dict(action, origin="user") for action in user_actions]
