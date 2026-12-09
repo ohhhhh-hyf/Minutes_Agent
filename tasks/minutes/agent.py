@@ -211,7 +211,14 @@ async def stream_minutes_agent(
                         items = vlm_res["agenda_items"]
                         titles = [str(it.get("title", "")) for it in items]
                         logger.info(f"[VLM:RES] status=success items={len(items)} titles={titles}")
-                        agenda_source = vlm_res
+                        # VLM 返回的是 agenda_items 别名；转换为 AgendaPlan 契约要求的 items 结构
+                        agenda_source = {
+                            "meta": {
+                                "theme": vlm_res.get("theme") or "",
+                                "attendees": vlm_res.get("attendees") or [],
+                            },
+                            "items": items,
+                        }
                         break
                     else:
                         logger.warning(f"[VLM:RES] status=empty_or_failed file={resolved_doc.name}")
