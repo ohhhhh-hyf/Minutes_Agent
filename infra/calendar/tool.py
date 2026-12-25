@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from typing import List, Tuple, Union, Optional
 from zoneinfo import ZoneInfo
 
@@ -30,6 +30,17 @@ from .models import (
 _TIMEZONE = ZoneInfo("Asia/Shanghai")
 _DATE_RE = re.compile(r"^\d{4}/\d{2}/\d{2}$")
 _DATETIME_RE = re.compile(r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}$")
+
+# 会议开始时间的对外唯一契约：仅接受以下两种写法（北京时间墙上时间）。
+#   YYYY-MM-DD HH:MM:SS
+#   YYYY-MM-DD HH:MM
+_MEETING_INPUT_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?$")
+_CST = timezone(timedelta(hours=8))
+
+
+class MeetingTimeFormatError(ValueError):
+    """会议开始时间不符合约定格式。"""
+
 
 _DATE_FORMATS = (
     "%Y-%m-%d %H:%M:%S",
@@ -108,6 +119,39 @@ def parse_meeting_start(
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=tz)
     return parsed.astimezone(tz)
+
+
+def normalize_meeting_start(value: str) -> str:
+    """严格校验并归一化会议开始时间。
+
+    仅接受两种写法（北京时间墙上时间）：
+    - ``YYYY-MM-DD HH:MM:SS``
+    - ``YYYY-MM-DD HH:MM``
+
+    空串原样返回空串（表示未提供会议时间，走无 Calendar 的态 B）。
+    校验通过后统一归一化为 ``YYYY-MM-DDTHH:MM:SS+08:00``，供 Calendar 使用。
+
+    Raises:
+        MeetingTimeFormatError: 格式不匹配或日期非法（如 2 月 30 日）。
+    """
+    text = str(value or "").strip()
+    if not text:
+        return ""
+
+    if not _MEETING_INPUT_RE.fullmatch(text):
+        raise MeetingTimeFormatError(
+            f"time 格式非法：{text!r}；仅支持 'YYYY-MM-DD HH:MM:SS' 或 'YYYY-MM-DD HH:MM'"
+        )
+
+    fmt = "%Y-%m-%d %H:%M:%S" if len(text) == 19 else "%Y-%m-%d %H:%M"
+    try:
+        parsed = datetime.strptime(text, fmt)
+    except ValueError as exc:
+        raise MeetingTimeFormatError(
+            f"time 不是合法的日期时间：{text!r}"
+        ) from exc
+
+    return parsed.replace(tzinfo=_CST).isoformat()
 
 
 def _days_in_month(year: int, month: int) -> int:
@@ -559,6 +603,8 @@ def resolve_deadlines(
 
 
 __all__ = [
+    "MeetingTimeFormatError",
+    "normalize_meeting_start",
     "parse_meeting_start",
     "resolve_deadline",
     "resolve_deadlines",

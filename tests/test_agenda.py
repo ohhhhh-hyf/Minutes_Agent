@@ -62,7 +62,7 @@ def test_ensure_agenda_plan_from_vlm_dict():
     vlm_dict = {
         "theme": "2026架构研讨会",
         "attendees": ["张三", "李四"],
-        "agenda_items": [
+        "items": [
             {"seq": "01", "title": "微服务治理演进", "presenters": ["赵工"]},
             {"seq": "02", "title": "茶歇合影留念", "presenters": []},
         ],
@@ -71,6 +71,23 @@ def test_ensure_agenda_plan_from_vlm_dict():
     assert plan.meta.theme == "2026架构研讨会"
     assert len(plan.items) == 2
     assert plan.items[0].title == "微服务治理演进"
+
+
+def test_ensure_agenda_plan_deprecated_keys_raise():
+    """严格校验：传入废弃别名 agenda_items 或 presenter/topic/speaker 必须报错."""
+    import pytest
+
+    with pytest.raises(ValueError, match="仅支持 items"):
+        ensure_agenda_plan({"agenda_items": [{"title": "议题"}]})
+
+    with pytest.raises(ValueError, match="仅支持 title, presenters"):
+        ensure_agenda_plan({"items": [{"title": "议题", "speaker": "张三"}]})
+
+    with pytest.raises(ValueError, match="仅支持 title, presenters"):
+        ensure_agenda_plan({"items": [{"title": "议题", "presenter": "张三"}]})
+
+    with pytest.raises(ValueError, match="仅支持 title, presenters"):
+        ensure_agenda_plan({"items": [{"topic": "议题", "presenters": []}]})
 
 
 def test_format1_named_speaker_timestamp():
@@ -213,6 +230,7 @@ def test_empty_or_no_match_fallback():
     assert probed == []
 
 
+
 def test_group_transcript_blocks_formats():
     """测试多种转写文本格式的解析兼容性."""
     text_ts = """
@@ -246,7 +264,7 @@ def test_opening_announcement_guard_single_block():
     """测试开场单发言块集中宣读多项议程（报菜名）时，不提前误激活未讨论的第三项."""
     agenda_dict = {
         "theme": "架构研讨与治理演进",
-        "agenda_items": [
+        "items": [
             {"seq": "01", "title": "交易链路架构演进", "presenters": []},
             {"seq": "02", "title": "跨机房容灾部署规划", "presenters": []},
             {"seq": "03", "title": "运营成本精细化管控", "presenters": []},

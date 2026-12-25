@@ -24,6 +24,11 @@ from tasks.minutes.visual import VISUAL_MINUTES_ENABLED
 from tasks.minutes.visual.llm import VisualLLM
 from tasks.minutes.visual.pipeline import agenerate_visual_minutes
 from tasks.minutes.visual.section_summary import agenerate_section_summary
+from tasks.minutes.memory import (
+    get_user_memory,
+    enrich_markdown_with_history,
+    run_background_memory_update,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -151,6 +156,7 @@ async def stream_minutes_agent(
     *,
     transcript: str,
     template_id: str = "",
+    memory_link: str = "",
     docs: list[str] | None = None,
     texts: dict[str, Any] | None = None,
     extra: dict[str, Any] | None = None,
@@ -187,13 +193,8 @@ async def stream_minutes_agent(
         logger.info(f"[visual_minutes:start] req_id={req_id} enabled=True, launching section_summary concurrently at second 0")
         summary_task = asyncio.create_task(agenerate_section_summary(transcript, client=client))
 
-    # 1. 议程判定与打标 (docs 图片走 VLM 提取，或从 extra/texts 中直接读取结构化/文本议题)
-    agenda_source = (
-        extra_params.get("agenda_plan")
-        or extra_params.get("agenda")
-        or texts_params.get("agenda")
-        or ""
-    )
+    # 1. 议程判定与打标 (docs 图片走 VLM 提取，或严格从 extra.agenda_plan 中读取结构化议程)
+    agenda_source = extra_params.get("agenda_plan") or ""
     if not agenda_source and docs:
         logger.info(f"[AGENDA:INPUT] received docs_count={len(docs)} user_id={uid} docs={docs}")
         for doc_item in docs:
@@ -210,7 +211,14 @@ async def stream_minutes_agent(
                         items = vlm_res["agenda_items"]
                         titles = [str(it.get("title", "")) for it in items]
                         logger.info(f"[VLM:RES] status=success items={len(items)} titles={titles}")
-                        agenda_source = vlm_res
+                        # VLM 返回的是 agenda_items 别名；转换为 AgendaPlan 契约要求的 items 结构
+                        agenda_source = {
+                            "meta": {
+                                "theme": vlm_res.get("theme") or "",
+                                "attendees": vlm_res.get("attendees") or [],
+                            },
+                            "items": items,
+                        }
                         break
                     else:
                         logger.warning(f"[VLM:RES] status=empty_or_failed file={resolved_doc.name}")
@@ -306,6 +314,7 @@ async def stream_minutes_agent(
     raw_markdown = "".join(full_chunks)
     cleaned_markdown = postprocess_minutes_markdown(raw_markdown, lang=lang)
 
+    # 7.1 先保存原始未挂接记忆的基础纪要 minutes.md
     if output_path:
         target_path = Path(output_path)
     else:
@@ -317,6 +326,46 @@ async def stream_minutes_agent(
         logger.info(f"[ARTIFACT:SAVE] type=minutes path={target_path}")
     except Exception as io_err:
         logger.warning(f"[ARTIFACT:SAVE:ERROR] type=minutes path={target_path} err={io_err}")
+
+    # 7.2 跨场次长期记忆双轨流转 (若顶层显式传入 memory_link 记忆通道标识)
+    final_markdown = cleaned_markdown
+    memory_target_path: Path | None = None
+    link_name = (memory_link or "").strip()
+    if link_name:
+        meeting_time = (extra.get("time") or "").strip() if isinstance(extra, dict) else "未知时间"
+        try:
+            mem = get_user_memory(uid, data_dir=DEFAULT_DATA_DIR)
+            # 毫秒级捞取历史 open 项 (Mem0 原生 top_k=30 + 切片双重保护)
+            active_open_items = mem.get_all(
+                filters={"user_id": uid, "memory_link": link_name, "status": "open"},
+                top_k=30,
+            ).get("results", [])[:30]
+
+            # 【慢轨分支：后台异步静默沉淀，完全脱离推流主生命周期】
+            asyncio.create_task(
+                run_background_memory_update(
+                    minutes_md=cleaned_markdown,
+                    active_open_items=active_open_items,
+                    memory_link=link_name,
+                    user_id=uid,
+                    meeting_time=meeting_time,
+                    mem=mem,
+                )
+            )
+
+            # 【快轨分支：用户侧分句级语义打标与文末历史记忆关联拼装 (~100ms)】
+            final_markdown = enrich_markdown_with_history(
+                minutes_md=cleaned_markdown,
+                active_open_items=active_open_items,
+                embedder=mem.embedding_model,
+            )
+
+            # 7.3 再保存包含历史溯源打标与关联卡片的 minutes_memory.md
+            memory_target_path = target_path.parent / "minutes_memory.md"
+            memory_target_path.write_text(final_markdown, encoding="utf-8")
+            logger.info(f"[ARTIFACT:SAVE] type=minutes_memory path={memory_target_path}")
+        except Exception as mem_err:
+            logger.warning(f"[MEMORY:ERROR] req_id={req_id} err={mem_err}", exc_info=True)
 
     # 8. 图文智能纪要流水线（当图文开关开启且智能章节任务拉起时）
     visual_file_name = ""
@@ -333,7 +382,7 @@ async def stream_minutes_agent(
         try:
             logger.info(f"[visual_minutes:pipeline:start] req_id={req_id} path={visual_html_path}")
             await agenerate_visual_minutes(
-                minutes_markdown=cleaned_markdown,
+                minutes_markdown=final_markdown,
                 meeting_transcript=transcript,
                 output_path=str(visual_html_path),
                 llm=VisualLLM(client),
@@ -348,10 +397,13 @@ async def stream_minutes_agent(
     cost_time = round(time.perf_counter() - start_time, 2)
     logger.info(f"[MINUTES:DONE] req_id={req_id} dur={cost_time:.2f}s file={target_path}")
     data_payload: dict[str, Any] = {
-        "content": cleaned_markdown,
-        "text": cleaned_markdown,
-        "file_name": target_path.name,
+        "content": final_markdown,
+        "text": final_markdown,
+        "file_name": memory_target_path.name if (link_name and memory_target_path and memory_target_path.is_file()) else target_path.name,
+        "minutes_file": str(target_path),
     }
+    if memory_target_path and memory_target_path.is_file():
+        data_payload["memory_file"] = str(memory_target_path)
     if visual_file_name:
         data_payload["visual_file"] = visual_file_name
 
@@ -370,6 +422,7 @@ async def generate_minutes(
     *,
     transcript: str,
     template_id: str = "",
+    memory_link: str = "",
     docs: list[str] | None = None,
     texts: dict[str, Any] | None = None,
     extra: dict[str, Any] | None = None,
@@ -386,6 +439,7 @@ async def generate_minutes(
     async for line in stream_minutes_agent(
         transcript=transcript,
         template_id=template_id,
+        memory_link=memory_link,
         docs=docs,
         texts=texts,
         extra=extra,
@@ -401,4 +455,8 @@ async def generate_minutes(
         elif event.get("type") == "done":
             last_done = event
 
-    return postprocess_minutes_markdown("".join(content_chunks), lang=lang), last_done
+    final_content = (
+        last_done.get("data", {}).get("content")
+        or postprocess_minutes_markdown("".join(content_chunks), lang=lang)
+    )
+    return final_content, last_done

@@ -20,6 +20,7 @@ from collections.abc import AsyncIterator, Iterable
 from typing import Any
 
 from .config import LLMSettings, resolve_llm_settings
+from .ws_client import acomplete_sft, astream_sft
 
 logger = logging.getLogger("infra.llm.client")
 
@@ -62,6 +63,10 @@ class LLMClient:
     def _retry_delay(self, attempt: int) -> float:
         return min(1.0 * (2**attempt), 8.0)
 
+    @property
+    def _is_sft(self) -> bool:
+        return (self.cfg.backend or "").strip().lower() == "sft"
+
     def _build_request(self, body: dict[str, Any]) -> urllib.request.Request:
         payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
         headers = {
@@ -70,6 +75,21 @@ class LLMClient:
         }
         url = f"{self.base_url}/chat/completions"
         return urllib.request.Request(url, data=payload, headers=headers, method="POST")
+
+    def _record_usage(self, usage: dict[str, Any] | None) -> None:
+        if not isinstance(usage, dict):
+            return
+        try:
+            total = int(usage.get("total_tokens", 0))
+        except (TypeError, ValueError):
+            return
+        if total < 0:
+            return
+        with self._lock:
+            self.usage_totals["calls"] += 1
+            self.usage_totals["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
+            self.usage_totals["completion_tokens"] += int(usage.get("completion_tokens") or 0)
+            self.usage_totals["total_tokens"] += total
 
     def _stream_sync(
         self,
@@ -147,6 +167,38 @@ class LLMClient:
             {"role": "system", "content": sys_val},
             {"role": "user", "content": usr_val},
         ]
+
+        if self._is_sft:
+            t0 = time.perf_counter()
+            first_token_logged = False
+            chunks_count = 0
+            usage_holder: dict[str, Any] = {}
+            logger.info(f"[LLM:STREAM:START] model={self.model} stream=True")
+            async for delta in astream_sft(
+                url=self.base_url,
+                sender=self.cfg.sender,
+                api_key=self.api_key,
+                model=self.model,
+                messages=messages,
+                temperature=self.temperature if temperature is None else float(temperature),
+                max_tokens=self.cfg.sft_max_tokens if max_tokens is None else int(max_tokens),
+                top_k=self.cfg.top_k,
+                enable_thinking=self.cfg.enable_thinking,
+                skip_special_tokens=self.cfg.skip_special_tokens,
+                recv_timeout=self.timeout if timeout is None else float(timeout),
+                usage_out=usage_holder,
+            ):
+                if not first_token_logged:
+                    ttft = time.perf_counter() - t0
+                    logger.info(f"[LLM:STREAM:FIRST_TOKEN] ttft={ttft:.3f}s")
+                    first_token_logged = True
+                chunks_count += 1
+                yield delta
+            self._record_usage(usage_holder)
+            dur = time.perf_counter() - t0
+            logger.info(f"[LLM:STREAM:DONE] dur={dur:.3f}s chunks={chunks_count}")
+            return
+
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue()
 
@@ -248,6 +300,26 @@ class LLMClient:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
+
+        if self._is_sft:
+            t0 = time.perf_counter()
+            content, usage = await acomplete_sft(
+                url=self.base_url,
+                sender=self.cfg.sender,
+                api_key=self.api_key,
+                model=self.model,
+                messages=messages,
+                temperature=self.temperature if temperature is None else float(temperature),
+                max_tokens=self.cfg.sft_max_tokens if max_tokens is None else int(max_tokens),
+                top_k=self.cfg.top_k,
+                enable_thinking=self.cfg.enable_thinking,
+                skip_special_tokens=self.cfg.skip_special_tokens,
+                recv_timeout=self.timeout if timeout is None else float(timeout),
+            )
+            self._record_usage(usage)
+            logger.info(f"[LLM:CHAT:DONE] model={self.model} dur={time.perf_counter() - t0:.3f}s")
+            return content
+
         return await asyncio.to_thread(
             self._chat_sync,
             messages,

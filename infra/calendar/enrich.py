@@ -3,7 +3,7 @@
 以 1:1 绝对对齐方式，批处理待办列表中的 deadline 字段：
 - 严格保持与输入 actions 列表长度 1:1，空项在内存中秒过，零 Token 损耗；
 - 杜绝穿插 null 时的下标偏移错位；
-- 产出 deadline_raw（事实留存）、deadline_display（人读展示）与 deadline（标准机读时间戳）。
+- 产出 deadline_raw（事实留存）、deadline_display（人读展示）与 deadline（ISO 8601 带 +08:00 的机读时间戳）。
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from .config import DEFAULT_TIMEZONE
 
 logger = logging.getLogger("agentflow")
 
+_CST_OFFSET = "+08:00"
 
 _SLOT_TIME_MAP = {
     "上午": "12:00:00",
@@ -49,7 +50,7 @@ def _format_display(item: Dict[str, Any]) -> Optional[str]:
 
 
 def _format_iso_deadline(item: Dict[str, Any]) -> Optional[str]:
-    """格式化标准机读 ISO 8601 时间戳（如 2026-10-30T18:00:00）。"""
+    """格式化标准机读 ISO 8601 时间戳（如 2026-10-30T18:00:00+08:00）。"""
     base = item.get("deadline")
     if not base:
         return None
@@ -62,12 +63,12 @@ def _format_iso_deadline(item: Dict[str, Any]) -> Optional[str]:
         date_part, time_part = base_str.split(" ", 1)
         if len(time_part) == 5:  # HH:MM
             time_part = f"{time_part}:00"
-        return f"{date_part}T{time_part}"
+        return f"{date_part}T{time_part}{_CST_OFFSET}"
 
     # 2. 纯日期：2026-10-30
     if re.fullmatch(r"^\d{4}-\d{2}-\d{2}$", base_str):
         time_part = _SLOT_TIME_MAP.get(str(slot or "").strip(), "18:00:00")
-        return f"{base_str}T{time_part}"
+        return f"{base_str}T{time_part}{_CST_OFFSET}"
 
     return base_str
 
