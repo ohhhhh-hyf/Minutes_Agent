@@ -1,21 +1,24 @@
-"""agenda alignment -- 议题有效性判定与原文切片对齐引擎 (零旧代码依赖).
+"""agenda alignment -- 统一议题对齐与原文切片引擎 (零第三方依赖、零硬编码实例).
 
 核心能力:
-1. group_transcript_blocks: 兼容标准与非标准时间戳、冒号、括号发言人行，聚合为天然发言块 (DiscussionBlock);
-2. 双轨对齐路由:
-   - Track A (NAMED): 议程有明确主讲人且实录有实名发言，通过发言人网络与专名加权对齐;
-   - Track B (CONTENT): 议程无主讲人或实录 >=80% 匿名代号，基于中文职场尊称泛化、转场路标与单调状态机对齐;
-3. 实质性研讨保护与仪式性剪枝 (is_trivial_ceremonial_item):
-   - 结合 _SUBSTANTIVE_KEYWORDS 与内容字数，保护致辞、交流、签约等实质性研讨;
-   - 过滤纯动线、作息与空头过场仪式 (合影、开场视频播放等);
-4. build_tagged_transcript_with_head_tail: 物理保护开场背景与会末定调，生成结构化切片实录;
-5. process_agenda_for_minutes: 统一对外纯算法接口，无大模型调用，毫秒级完成对齐。
+1. 三类 ASR 文本统一解析 (group_transcript_blocks):
+   - 格式 1: 姓名 xx:xx:xx \\n 发言内容 (实名)
+   - 格式 2: 说话人x xx:xx:xx \\n 发言内容 (匿名代号)
+   - 格式 3: 发言内容 \\n 发言内容 (无说话人、无时间戳纯换行)
+   同时兼容常见冒号/方括号时间戳变体，并通过自适应微块聚合归一化为 150~250 字语义块。
+2. 统一多信号融合对齐 (align_agenda_with_transcript):
+   - 取消双轨硬切换与单向死锁状态机，支持议题乱序与话题回环；
+   - 融合汇报人锚点、正文点名、双语专名、通用转场路标、动态 BM25 (整词 + 字符 Bigram) 与时序惯性；
+   - 孤岛平滑 + 纯客观证据剔除未讨论议题 (无硬编码仪式词表)。
+3. 零丢失结构化切片 (build_tagged_transcript_with_head_tail):
+   - 保留开场背景、会末定调与中间未归类补充上下文，毫秒级完成对齐。
 """
 from __future__ import annotations
 
-import copy
 import logging
+import math
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -34,17 +37,19 @@ logger = logging.getLogger("tasks.minutes.agenda.alignment")
 
 @dataclass
 class DiscussionBlock:
-    """连续单人发言块."""
+    """归一化后的讨论微块."""
 
     speaker: str
     timestamp: str
     content: str
     index: int = 0
+    is_named: bool = False
+    speakers: list[str] = field(default_factory=list)
 
 
 @dataclass
 class ValidAgendaItem:
-    """经审核确认现场实际深入讨论的有效业务/技术议题."""
+    """经客观对齐确认现场实际讨论的有效议题."""
 
     seq: str
     title: str
@@ -63,616 +68,439 @@ class AgendaProcessResult:
     tagged_transcript: str
 
 
-# ── 转写分块与发言人解析正则 ─────────────────────────────────────────────────
+# ── 三类 ASR 文本解析与自适应微块聚合 ────────────────────────────────────────
 
-_ENGLISH_NAME_PATTERN = r"[A-Z][A-Za-z.'’\-]*(?:\s+[A-Z][A-Za-z.'’\-]*){0,2}"
-_SPEAKER_LABEL_PATTERN = (
-    r"(?:[^\n:：\d]{1,16}"
-    r"|(?:发言者|说话人|发言人|主讲人|参会人|与会人|Speaker|User|Participant)\s*[\-_#]?\s*\d{1,4}"
-    rf"|{_ENGLISH_NAME_PATTERN})"
+_CHUNK_TARGET_CHARS = 100
+_CHUNK_MAX_CHARS = 250
+_SHORT_MEETING_CHARS = 800
+
+# 精确匹配 "姓名/说话人x xx:xx:xx" 独立头部行（排除含句末标点的普通正文）
+_HEADER_LINE_RE = re.compile(
+    r"^(?P<speaker>[^。！？，,\n:：\[\]【】]{1,24})\s+"
+    r"(?P<ts>\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?)\s*$"
 )
 
-_SPEAKER_TS_PATTERN = re.compile(
-    rf"^(?:"
-    rf"(?:\[?(\d{{1,2}}:\d{{2}}(?::\d{{2}})?(?:\.\d+)?)]?\s+({_SPEAKER_LABEL_PATTERN}))"
-    rf"|"
-    rf"(?:({_SPEAKER_LABEL_PATTERN})\s*(?:[:：])?\s+\[?(\d{{1,2}}:\d{{2}}(?::\d{{2}})?(?:\.\d+)?)\]?)"
-    rf")(?:\s*[:：]|\s*$|\s+(?=\S))",
-    re.M,
+# 兼容带括号/冒号时间戳变体: [00:00:10] 张三: / 张三 [00:00:20]:
+_VARIANT_TS_RE = re.compile(
+    r"^(?:"
+    r"\[(?P<ts1>\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?)\]\s*(?P<sp1>[^\n:：]{1,24})\s*[:：]?"
+    r"|"
+    r"(?P<sp2>[^\n:：\[\]]{1,24})\s*\[(?P<ts2>\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?)\]\s*[:：]?"
+    r")\s*(?P<body>.*)$"
 )
 
-_SPEAKER_COLON_PATTERN = re.compile(
-    r"^(?:【([^】\n]{2,16})】|\[([A-Za-z][A-Za-z .'’\-]{1,31})\]|([^\n\d:：]{2,32})\s*[:：])\s*",
-    re.M,
+# 兼容纯括号/冒号无时间戳头部行: 【赵六】 / 孙七：
+_COLON_HEAD_RE = re.compile(
+    r"^(?:【(?P<sp1>[^】\n]{1,24})】|(?P<sp2>[^\n\d:：。！？，,]{1,24})\s*[:：])\s*(?P<body>.*)$"
 )
 
-
-def group_transcript_blocks(transcript: str) -> list[DiscussionBlock]:
-    """把纯转录实录聚合成连续的发言人讨论块 (彻底不依赖标题行断点)."""
-    raw_text = (transcript or "").strip()
-    if not raw_text:
-        return []
-
-    text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
-    # 归一化连续多个空行
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    matches = list(_SPEAKER_TS_PATTERN.finditer(text))
-
-    is_colon_mode = False
-    if not matches:
-        matches = list(_SPEAKER_COLON_PATTERN.finditer(text))
-        is_colon_mode = bool(matches)
-
-    blocks: list[DiscussionBlock] = []
-    if matches:
-        for idx, m in enumerate(matches):
-            if is_colon_mode:
-                sp = (m.group(1) or m.group(2) or m.group(3) or "").strip()
-                ts = ""
-            else:
-                if m.group(1):
-                    ts = (m.group(1) or "").strip()
-                    sp = (m.group(2) or "").strip()
-                else:
-                    sp = (m.group(3) or "").strip()
-                    ts = (m.group(4) or "").strip()
-            next_start = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
-            body = text[m.end():next_start].strip()
-            blocks.append(
-                DiscussionBlock(
-                    speaker=sp,
-                    timestamp=ts,
-                    content=body,
-                    index=idx,
-                )
-            )
-    else:
-        # 无任何发言人标签时按自然段保底切分
-        paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
-        if not paragraphs:
-            paragraphs = [line.strip() for line in text.splitlines() if line.strip()]
-        for i, p in enumerate(paragraphs):
-            blocks.append(
-                DiscussionBlock(
-                    speaker="现场发言人",
-                    timestamp="",
-                    content=p,
-                    index=i,
-                )
-            )
-
-    return blocks
-
-
-# ── 匿名发言人与自适应轨道判定 ───────────────────────────────────────────────
-
-_ANON_RATIO_FOR_CONTENT_TRACK = 0.8
-
-
-def _is_anonymous_speaker(speaker: str) -> bool:
-    """判定发言人是否为匿名/数字代号发言人 (如 发言者 1、说话人 2、Speaker 1、现场发言人 等)."""
-    s = (speaker or "").strip()
-    if not s or s in {"现场发言人", "主持人", "评委", "MC", "会务"}:
-        return True
-    return bool(
-        re.match(
-            r"^(?:发言者|说话人|发言人|主讲人|参会人|与会人|Speaker|User|Participant)\s*[\-_#]?\s*\d+$",
-            s,
-            re.I,
-        )
-    )
-
-
-def _detect_alignment_track(plan: AgendaPlan, blocks: list[DiscussionBlock]) -> str:
-    """自适应判定对齐策略:
-    - Track A (NAMED): 既定议程中包含明确的汇报人姓名，且发言人列表中包含非匿名真实人名;
-    - Track B (CONTENT): 议程单无主讲人，或者实录发言人中绝大多数 (>=80%) 为匿名代号。
-    """
-    has_plan_presenters = any(bool(it.presenters) for it in plan.items)
-    if not has_plan_presenters:
-        return "CONTENT"
-
-    total_blocks = len(blocks)
-    if total_blocks == 0:
-        return "NAMED"
-
-    anon_count = sum(1 for b in blocks if _is_anonymous_speaker(b.speaker))
-    if anon_count / total_blocks >= _ANON_RATIO_FOR_CONTENT_TRACK:
-        return "CONTENT"
-
-    return "NAMED"
-
-
-# ── 特征词提取与泛化信号网络 (通用算法，零硬编码) ───────────────────────────
-
-_GENERIC_TOKENS = {
-    # 英文泛词
-    "for", "and", "the", "with", "from", "service", "cloud", "version", "review",
-    "audio", "speech", "system", "project", "patch", "commercial", "release",
-    # 中文泛词
-    "版本", "发布", "评审", "商用", "补丁", "需求", "优化", "例会", "实践", "技术", "洞察",
-    "服务", "议题", "主题", "讨论", "分享", "进展", "同步", "委员会", "方案", "架构",
-    "测试", "开发", "上线", "业务", "系统", "管理", "平台", "处理", "应用", "探索",
-    "语音", "音频", "声学", "核心", "关键", "主要", "重点",
-}
-
-_CONTENT_EVENT_KEYWORDS_EN = (
-    "keynote", "opening remarks", "speech", "address", "panel", "q&a",
-    "discussion", "signing ceremony", "award", "group photo", "video",
-    "break", "lunch", "tour", "demo",
-)
-
-
-def extract_distinctive_tokens(text: str) -> list[str]:
-    """提取排除了通用业务泛词的专有区分性词群."""
-    en_tokens = [tok.lower() for tok in re.findall(r"[A-Za-z0-9_\-\.]{3,}", text)]
-    en_distinct = [
-        tok for tok in en_tokens
-        if tok not in _GENERIC_TOKENS and not re.match(r"^\d+(?:\.\d+)*$", tok)
-    ]
-    segments = re.split(r"[与及和的在向从对关于、，,·\-_/\\|\s:：\(\)（）【】]+", text)
-    cn_tokens = []
-    for seg in segments:
-        clean = re.sub(r"[A-Za-z0-9_\-\.\s:：\(\)（）【】]", "", seg)
-        chunks = re.findall(r"[\u4e00-\u9fa5]{2,}", clean)
-        for c in chunks:
-            c_clean = c
-            for g in sorted(_GENERIC_TOKENS, key=len, reverse=True):
-                c_clean = c_clean.replace(g, "")
-            if len(c_clean) >= 2 and c_clean not in _GENERIC_TOKENS:
-                cn_tokens.append(c_clean)
-                if len(c_clean) >= 4:
-                    if c_clean[:2] not in _GENERIC_TOKENS:
-                        cn_tokens.append(c_clean[:2])
-                    if c_clean[-2:] not in _GENERIC_TOKENS:
-                        cn_tokens.append(c_clean[-2:])
-            elif len(c) >= 2 and c not in _GENERIC_TOKENS:
-                cn_tokens.append(c)
-    return list(dict.fromkeys(en_distinct + cn_tokens))
-
-
-def _match_token_in_text(token: str, text: str) -> bool:
-    """整词边界或安全子串匹配."""
-    if not token or not text:
-        return False
-    if re.match(r"^[A-Za-z0-9_\-\.]+$", token):
-        pattern = rf"\b{re.escape(token)}\b"
-        return bool(re.search(pattern, text, re.IGNORECASE))
-    if len(token) >= 2:
-        return token.lower() in text.lower()
-    return False
-
-
-def _build_item_signals_for_content_track(
-    it: AgendaItemParsed, *, lang: str = "zh"
-) -> list[str]:
-    """为无主讲人/匿名模式 (Track B) 构建高敏路标与核心语义特征词集 (纯通用规则)."""
-    title = (it.title or "").strip()
-    signals: list[str] = []
-    if title:
-        signals.append(title)
-
-    tokens = extract_distinctive_tokens(title)
-    for tok in tokens:
-        if len(tok) >= 2:
-            signals.append(tok)
-
-    combined = title
-
-    if normalize_lang(lang) == "en":
-        combined_lower = combined.casefold()
-        for keyword in _CONTENT_EVENT_KEYWORDS_EN:
-            if keyword in combined_lower:
-                signals.append(keyword)
-        for role in ("CEO", "CTO", "CFO", "COO", "VP", "Director", "Manager", "Lead", "Head"):
-            if re.search(rf"\b{re.escape(role)}\b", combined, re.IGNORECASE):
-                signals.append(role)
-        for match in re.finditer(r"\b(?:Dr|Prof)\.?\s+([A-Z][A-Za-z.'’\-]*)", combined, re.IGNORECASE):
-            signals.append(match.group(0))
-            signals.append(match.group(1))
-        return list(dict.fromkeys(s for s in signals if s and len(s) >= 2))
-
-    # 通用角色与尊称提取 (提取姓氏+尊称如 张总、李工、王主任等)
-    m_role = re.search(r"([\u4e00-\u9fa5]{1,4})(?:总|工|老师|主任|院长|博士|专家|主席)", combined)
-    if m_role:
-        leader_name = m_role.group(1)
-        role_type = combined[m_role.end() - 1]
-        signals.append(m_role.group(0))
-        signals.append(leader_name)
-        if len(leader_name) >= 2:
-            surname = leader_name[0]
-            signals.append(f"{surname}{role_type}")
-
-    # 环节与领域关键词通用泛化
-    if any(k in combined for k in ("致辞", "讲话", "开幕")):
-        signals.extend(["致辞", "讲话"])
-        if m_role:
-            signals.append(f"{m_role.group(0)}致辞")
-            if len(leader_name) >= 2:
-                signals.append(f"{leader_name[0]}{role_type}致辞")
-    if any(k in combined for k in ("交流", "问答", "答疑", "互动", "讨论")):
-        signals.extend(["团队交流", "互动交流", "现场问答", "自由交流", "互动答疑", "提问环节"])
-    if any(k in combined for k in ("签署", "签发", "签约", "授予", "任务令")):
-        signals.extend(["任务令", "签署仪式", "签发仪式", "签约仪式", "签署与授予"])
-    if any(k in combined for k in ("合影", "拍照", "留念")):
-        if any(k in combined for k in ("全体", "全员")):
-            signals.extend(["全体合影", "全员合影", "全体参会人员", "全体与会人员", "移步进行", "移步"])
-        else:
-            signals.extend(["合影留念", "合影"])
-    if any(k in combined for k in ("视频", "开场", "观看", "播放")):
-        signals.extend(["视频观看", "开场视频", "视频播放"])
-
-    return list(dict.fromkeys(s for s in signals if s and len(s) >= 2))
-
-
-# ── 转场路标与高置信信号库 ───────────────────────────────────────────────────
-
-_TRANSITION_ROADSIGN_PATTERN = re.compile(
-    r"(?:接下来|下面|现在|进入|进行|开启|有请|开始|议程|环节|仪式|请.*?移步|移步|尾声)"
-)
-
-_HIGH_CONFIDENCE_SIGNALS = {
-    "全体合影", "全员合影", "任务令签署", "任务令签发", "签发仪式", "签署与授予",
-    "团队交流", "互动交流", "领导致辞",
-}
-
-_TRANSITION_ROADSIGN_PATTERN_EN = re.compile(
-    r"\b(?:next|moving on|let'?s move|up next|switching to|going to|"
-    r"start with|begin with|wrap up)\b",
-    re.IGNORECASE,
-)
-
-_HIGH_CONFIDENCE_SIGNALS_EN = {
-    "group photo", "signing ceremony", "q&a", "keynote", "opening remarks",
-}
-
-
-# ── 礼仪性/动线剪枝与实质性研讨保护规则 ─────────────────────────────────────
-
-_CEREMONIAL_ITEM_PATTERN = re.compile(
-    r"(?:"
-    r"合影|拍照|留念|留影|"
-    r"视频观看|开场视频|视频播放|播放视频|暖场视频|宣传片|短片观看|"
-    r"午餐|晚餐|工作餐|就餐|用餐|茶歇|中歇|休息|自由活动|"
-    r"乘车|漫步|步行|参访|参观|走进|集合|签到|领取资料|返程|签退"
-    r")",
+_ANON_SPEAKER_RE = re.compile(
+    r"^(?:发言者|说话人|发言人|主讲人|参会人|与会人|Speaker|User|Participant)\s*[\-_#]?\s*\d+$",
     re.I,
 )
 
-_SUBSTANTIVE_KEYWORDS = (
-    "评审", "发布", "架构", "优化", "演进", "算法", "模型", "系统", "洞察",
-    "研讨", "答辩", "方案", "技术", "代码", "指标", "时延", "版本", "立项", "排期",
-    "致辞", "讲话", "报告", "演讲", "分享", "互动", "交流", "问答", "签署", "授予",
-    "设计", "规划", "总结", "推进", "进展", "对齐", "拉通", "测试", "部署", "商用",
-    "任务令", "动员", "表彰", "誓师",
-)
 
-_CEREMONIAL_ITEM_PATTERN_EN = re.compile(
-    r"\b(?:"
-    r"group photo|photo|video|warm[- ]up video|promo|"
-    r"coffee break|break|lunch|dinner|refreshments|"
-    r"tour|visit|walk|gather|sign[- ]in|registration|"
-    r"collect materials|departure|check[- ]out"
-    r")\b",
+def _is_anonymous_speaker(speaker: str) -> bool:
+    s = (speaker or "").strip()
+    if not s or s in {"现场发言人", "主持人", "评委", "MC", "会务"}:
+        return True
+    return bool(_ANON_SPEAKER_RE.match(s))
+
+
+@dataclass
+class _Utterance:
+    speaker: str
+    is_named: bool
+    timestamp: str
+    text: str
+
+
+def _parse_utterances(transcript: str) -> list[_Utterance]:
+    """将三类 ASR 文本统一解析为原子话轮列表."""
+    raw = (transcript or "").strip()
+    if not raw:
+        return []
+    text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.splitlines()
+    non_empty_count = sum(1 for ln in lines if ln.strip())
+
+    # 1. 优先探测标准头部行格式 (格式 1 & 格式 2: "姓名/说话人x xx:xx:xx") 及时间戳变体
+    header_hits: list[tuple[int, str, str, str]] = []
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        m = _HEADER_LINE_RE.match(stripped)
+        if m:
+            header_hits.append((idx, m.group("speaker").strip(), m.group("ts").strip(), ""))
+            continue
+        mv = _VARIANT_TS_RE.match(stripped)
+        if mv:
+            sp = (mv.group("sp1") or mv.group("sp2") or "").strip()
+            ts = (mv.group("ts1") or mv.group("ts2") or "").strip()
+            body = (mv.group("body") or "").strip()
+            header_hits.append((idx, sp, ts, body))
+
+    # 要求至少命中 2 条头部行（或短文本 >= 1 条且占主体），防止纯正文时间数字误判
+    if len(header_hits) >= 2 or (len(header_hits) == 1 and non_empty_count <= 3):
+        return _collect_from_headers(lines, header_hits)
+
+    # 2. 探测纯冒号/方括号头部行格式
+    colon_hits: list[tuple[int, str, str, str]] = []
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        mc = _COLON_HEAD_RE.match(stripped)
+        if mc:
+            sp = (mc.group("sp1") or mc.group("sp2") or "").strip()
+            body = (mc.group("body") or "").strip()
+            colon_hits.append((idx, sp, "", body))
+
+    if len(colon_hits) >= 2:
+        return _collect_from_headers(lines, colon_hits)
+
+    # 3. 格式 3: 无说话人、无时间戳，纯换行分隔
+    utterances: list[_Utterance] = []
+    for line in lines:
+        s = line.strip()
+        if s:
+            utterances.append(_Utterance(speaker="", is_named=False, timestamp="", text=s))
+    return utterances
+
+
+def _collect_from_headers(
+    lines: list[str], hits: list[tuple[int, str, str, str]]
+) -> list[_Utterance]:
+    utterances: list[_Utterance] = []
+    for i, (line_idx, sp, ts, inline_body) in enumerate(hits):
+        next_idx = hits[i + 1][0] if i + 1 < len(hits) else len(lines)
+        body_lines = [inline_body] if inline_body else []
+        for k in range(line_idx + 1, next_idx):
+            s = lines[k].strip()
+            if s:
+                body_lines.append(s)
+        body = "\n".join(body_lines).strip()
+        if not body:
+            continue
+        utterances.append(
+            _Utterance(
+                speaker=sp,
+                is_named=not _is_anonymous_speaker(sp),
+                timestamp=ts,
+                text=body,
+            )
+        )
+    return utterances
+
+
+def _split_long_text(text: str, target: int = _CHUNK_TARGET_CHARS, max_len: int = _CHUNK_MAX_CHARS) -> list[str]:
+    """将超长独白按句末标点或换行切分为约 target 字的片段."""
+    if len(text) <= max_len:
+        return [text]
+    sentences = [s.strip() for s in re.split(r"(?<=[。！？.!?\n])", text) if s.strip()]
+    if len(sentences) <= 1:
+        return [text[i : i + target] for i in range(0, len(text), target)]
+
+    chunks: list[str] = []
+    buf: list[str] = []
+    buf_len = 0
+    for sent in sentences:
+        if buf_len + len(sent) > max_len and buf:
+            chunks.append("".join(buf).strip())
+            buf = [sent]
+            buf_len = len(sent)
+        else:
+            buf.append(sent)
+            buf_len += len(sent)
+            if buf_len >= target:
+                chunks.append("".join(buf).strip())
+                buf = []
+                buf_len = 0
+    if buf:
+        chunks.append("".join(buf).strip())
+    return [c for c in chunks if c]
+
+
+def group_transcript_blocks(transcript: str) -> list[DiscussionBlock]:
+    """将三类 ASR 文本统一解析并保留原子话轮结构 (供外部调用或下游微块聚合)."""
+    utterances = _parse_utterances(transcript)
+    return [
+        DiscussionBlock(
+            speaker=u.speaker or "现场发言人",
+            timestamp=u.timestamp,
+            content=u.text,
+            index=i,
+            is_named=u.is_named,
+            speakers=[u.speaker] if u.speaker else [],
+        )
+        for i, u in enumerate(utterances)
+    ]
+
+
+def _build_semantic_chunks(transcript: str) -> list[DiscussionBlock]:
+    """将三类 ASR 文本统一解析并归一化为语义微块.
+
+    - 格式 1/2 (有说话人): 仅合并同一说话人的连续短句、拆分超长独白，绝不跨说话人合并。
+    - 格式 3 (纯换行): 总字数 < 800 的短文本直接按行保留；长文本按 100 字左右聚合微块。
+    """
+    utterances = _parse_utterances(transcript)
+    if not utterances:
+        return []
+
+    total_chars = sum(len(u.text) for u in utterances)
+    has_any_speaker = any(bool(u.speaker) for u in utterances)
+
+    # 先拆分超长独白
+    expanded: list[_Utterance] = []
+    for u in utterances:
+        for part in _split_long_text(u.text):
+            expanded.append(_Utterance(u.speaker, u.is_named, u.timestamp, part))
+
+    # 格式 3 且总字数 < 800 的短文本，直接按原子行成块
+    if not has_any_speaker and total_chars < _SHORT_MEETING_CHARS:
+        return [
+            DiscussionBlock(
+                speaker="",
+                timestamp="",
+                content=u.text,
+                index=i,
+                is_named=False,
+                speakers=[],
+            )
+            for i, u in enumerate(expanded)
+        ]
+
+    chunks: list[DiscussionBlock] = []
+    cur_texts: list[str] = []
+    cur_speakers: list[str] = []
+    cur_ts = ""
+    cur_named = False
+    cur_len = 0
+
+    def _flush() -> None:
+        nonlocal cur_texts, cur_speakers, cur_ts, cur_named, cur_len
+        if not cur_texts:
+            return
+        unique_spk = list(dict.fromkeys(s for s in cur_speakers if s))
+        primary_spk = unique_spk[0] if unique_spk else ""
+        chunks.append(
+            DiscussionBlock(
+                speaker=primary_spk,
+                timestamp=cur_ts,
+                content="\n".join(cur_texts),
+                index=len(chunks),
+                is_named=cur_named,
+                speakers=unique_spk,
+            )
+        )
+        cur_texts = []
+        cur_speakers = []
+        cur_ts = ""
+        cur_named = False
+        cur_len = 0
+
+    for u in expanded:
+        u_len = len(u.text)
+        same_speaker = (not cur_texts) or (u.speaker == (cur_speakers[-1] if cur_speakers else ""))
+
+        # 格式 1/2 只要切换说话人立即切块；同一说话人或格式 3 达标字数后切块
+        if cur_texts and not same_speaker:
+            _flush()
+        elif cur_texts and cur_len >= _CHUNK_TARGET_CHARS:
+            _flush()
+
+        if not cur_texts:
+            cur_ts = u.timestamp
+        cur_texts.append(u.text)
+        if u.speaker:
+            cur_speakers.append(u.speaker)
+        if u.is_named:
+            cur_named = True
+        cur_len += u_len
+
+        if cur_len >= _CHUNK_TARGET_CHARS and re.search(r"[。！？.!?]$", u.text):
+            _flush()
+
+    _flush()
+    return chunks
+
+
+# ── 通用双语分词、字符 Bigram 与动态 BM25 ────────────────────────────────────
+
+_GENERIC_TOKENS = {
+    # 英文通用词
+    "for", "and", "the", "with", "from", "that", "this", "have", "will",
+    "about", "into", "over", "after", "before", "what", "when", "where",
+    "topic", "agenda", "item", "meeting", "discussion", "review", "update",
+    # 中文通用词
+    "关于", "以及", "及其", "进行", "开展", "讨论", "汇报", "分享", "同步",
+    "方案", "问题", "情况", "工作", "事项", "议题", "主题", "环节", "内容",
+    "部分", "相关", "目前", "接下来", "下面", "大家", "我们", "你们", "他们",
+}
+
+_TRANSITION_ROADSIGN_ZH = re.compile(
+    r"(?:接下来|下面|现在|进入|开启|有请|开始|切到|转到|下一个|下一项|下一议题)"
+)
+_TRANSITION_ROADSIGN_EN = re.compile(
+    r"\b(?:next|moving on|let'?s move|up next|switching to|turn to|start with|begin with)\b",
     re.IGNORECASE,
 )
 
-_SUBSTANTIVE_KEYWORDS_EN = (
-    "review", "release", "architecture", "optimization", "evolution",
-    "algorithm", "model", "system", "insight", "workshop", "defense",
-    "proposal", "technical", "code", "metric", "latency", "version",
-    "launch", "roadmap", "speech", "remarks", "report", "presentation",
-    "share", "interaction", "exchange", "q&a", "signing", "award",
-    "design", "planning", "summary", "progress", "alignment", "testing",
-    "deployment", "commercial",
-)
 
-_PURE_LOGISTICS_KEYWORDS_EN = (
-    "tour", "visit", "walk", "gather", "sign-in", "registration",
-    "collect materials", "departure", "check-out", "break", "lunch", "dinner",
-)
+def extract_distinctive_tokens(text: str, *, lang: str = "zh") -> list[str]:
+    """提取去除通用泛词后的双语区分性词元."""
+    if not text:
+        return []
+    en_tokens = [
+        tok.lower()
+        for tok in re.findall(r"[A-Za-z0-9][A-Za-z0-9_\-\.]{1,}", text)
+        if tok.lower() not in _GENERIC_TOKENS and not re.match(r"^\d+(?:\.\d+)*$", tok)
+    ]
+    if normalize_lang(lang) == "en":
+        return list(dict.fromkeys(en_tokens))
+
+    segments = re.split(r"[与及和的在向从对关于、，,·\-_/\\|\s:：\(\)（）【】]+", text)
+    generic_cn = sorted((g for g in _GENERIC_TOKENS if len(g) >= 2 and not g.isascii()), key=len, reverse=True)
+    generic_split_re = re.compile("|".join(re.escape(g) for g in generic_cn)) if generic_cn else None
+
+    cn_tokens: list[str] = []
+    for seg in segments:
+        clean = re.sub(r"[A-Za-z0-9_\-\.\s:：\(\)（）【】]", "", seg)
+        for chunk in re.findall(r"[\u4e00-\u9fa5]{2,}", clean):
+            parts = generic_split_re.split(chunk) if generic_split_re else [chunk]
+            for part in parts:
+                if len(part) >= 2 and part not in _GENERIC_TOKENS:
+                    cn_tokens.append(part)
+    return list(dict.fromkeys(en_tokens + cn_tokens))
 
 
-def is_trivial_ceremonial_item(
-    item: AgendaItemParsed,
-    matched_blocks: list[DiscussionBlock],
-    *,
-    lang: str = "zh",
-) -> bool:
-    """判定一个议程项是否为纯会务过场或低密度仪式性环节 (非实质性研讨项).
+def _extract_subwords(tokens: list[str], *, lang: str = "zh") -> list[str]:
+    """对无空格长中文词元提取通用 4-gram 滑窗子词，解决长标题整词过长导致口语不命中的问题."""
+    if normalize_lang(lang) == "en":
+        return []
+    subwords: list[str] = []
+    token_set = set(tokens)
+    for tok in tokens:
+        if len(tok) >= 6 and re.fullmatch(r"[\u4e00-\u9fa5]+", tok):
+            for i in range(len(tok) - 3):
+                sw = tok[i : i + 4]
+                if sw not in token_set and sw not in _GENERIC_TOKENS:
+                    subwords.append(sw)
+    return list(dict.fromkeys(subwords))
 
-    保护判据:
-    1. 纯物理动线或餐饮作息且无技术性词汇: 直接剔除;
-    2. 零证据 (matched_blocks 为空): 纯仪式直接剔除;
-    3. 低密度过场: 发言块 <= 3 且总字数 < 120 字且命中仪式词: 直接剔除;
-    4. 实质性保护: 包含 _SUBSTANTIVE_KEYWORDS (如 致辞/讲话/互动/交流/签署/授予 等)
-       且总字数 >= 120 字: 坚决保留!
-    """
-    title = (item.title or "").strip()
-    combined = title
-    block_count = len(matched_blocks)
-    total_chars = sum(len(b.content) for b in matched_blocks)
+
+def _tokenize_for_bm25(text: str, *, lang: str = "zh") -> list[str]:
+    """生成整词(2x权重) + 字符 Bigram/N-gram(1x权重) 混合词袋."""
+    tokens: list[str] = []
+    distinctive = extract_distinctive_tokens(text, lang=lang)
+    for tok in distinctive:
+        tokens.append(tok)
+        tokens.append(tok)  # 完整专名词双倍权重
 
     if normalize_lang(lang) == "en":
-        has_ceremonial = bool(_CEREMONIAL_ITEM_PATTERN_EN.search(combined))
-        has_substantive = any(_match_token_in_text(k, combined) for k in _SUBSTANTIVE_KEYWORDS_EN)
+        # 英文补充 4-gram 词干片段以容忍轻微词形变化 (如 optimize / optimization)
+        for tok in distinctive:
+            if len(tok) >= 5:
+                tokens.append(tok[:4])
+        return tokens
 
-        if has_ceremonial:
-            pure_logistics = any(_match_token_in_text(k, combined) for k in _PURE_LOGISTICS_KEYWORDS_EN)
-            if pure_logistics and not any(_match_token_in_text(k, combined) for k in ("technical", "review", "report", "algorithm")):
-                return True
-            if block_count == 0:
-                return True
-            if block_count <= 3 and total_chars < 120:
-                return True
-            if has_substantive and total_chars >= 120:
-                return False
-            if total_chars < 150:
-                return True
-
-        if not item.presenters and not has_substantive and block_count <= 2 and total_chars < 60:
-            return True
-        return False
-
-    # 中文判定
-    has_ceremonial = bool(_CEREMONIAL_ITEM_PATTERN.search(combined))
-    has_substantive = any(k in combined for k in _SUBSTANTIVE_KEYWORDS)
-
-    if has_ceremonial:
-        # A1: 纯物理动线或餐饮作息
-        pure_logistics = any(k in combined for k in (
-            "乘车", "漫步", "步行", "参访", "参观", "走进", "集合", "签到", "领取资料", "返程", "签退",
-            "午餐", "晚餐", "工作餐", "就餐", "茶歇", "中歇", "休息", "自由活动",
-        ))
-        if pure_logistics and not any(k in combined for k in ("技术", "评审", "报告", "演进", "算法")):
-            return True
-
-        # A2: 零证据直接剔除 (避免出现"本次未讨论"的滑稽合影/视频)
-        if block_count == 0:
-            return True
-
-        # A3: 低密度过场吆喝 (<= 3 块 且 < 120 字)
-        if block_count <= 3 and total_chars < 120:
-            return True
-
-        # A4: 实质性保护 (如何刚总致辞、现场交流等，只要达到 120 字且含实质词，强制保留)
-        if has_substantive and total_chars >= 120:
-            return False
-
-        if total_chars < 150:
-            return True
-
-    # 情况 B: 弱讨论且无主讲人、无实质技术词
-    if not item.presenters and not has_substantive and block_count <= 2 and total_chars < 60:
-        return True
-
-    return False
+    # 中文提取连续 2 字 Bigram 抗 ASR 同音错字与切词差异
+    for chunk in re.findall(r"[\u4e00-\u9fa5]{2,}", text or ""):
+        if chunk in _GENERIC_TOKENS:
+            continue
+        for i in range(len(chunk) - 1):
+            bg = chunk[i : i + 2]
+            if bg not in _GENERIC_TOKENS:
+                tokens.append(bg)
+    return tokens
 
 
-# ── Track B: 基于语义信号与转场路标的单调状态机对齐引擎 ─────────────────────
-
-
-def _align_by_topics_and_roadsigns(
-    plan: AgendaPlan,
-    blocks: list[DiscussionBlock],
+def _compute_bm25_matrix(
+    chunks: list[DiscussionBlock],
+    items: list[AgendaItemParsed],
     *,
     lang: str = "zh",
-) -> list[ValidAgendaItem]:
-    """Track B: 基于主持人路标、语义特征词与单向流动的匿名实录对齐引擎."""
-    items = plan.items
-    if not items or not blocks:
+    k1: float = 1.0,
+    b: float = 0.4,
+) -> list[list[float]]:
+    """以当前会议微块为语料库，计算每个块对每个议题的饱和归一化 BM25 分 ([0, 3.0])."""
+    n_docs = len(chunks)
+    if n_docs == 0 or not items:
         return []
 
-    lang_key = normalize_lang(lang)
-    item_signals = {
-        it.seq: _build_item_signals_for_content_track(it, lang=lang_key)
-        for it in items
-    }
+    doc_tokens = [_tokenize_for_bm25(c.content, lang=lang) for c in chunks]
+    doc_tfs = [Counter(dt) for dt in doc_tokens]
+    doc_lens = [len(dt) for dt in doc_tokens]
+    avgdl = sum(doc_lens) / max(n_docs, 1)
 
-    transition_pattern = (
-        _TRANSITION_ROADSIGN_PATTERN_EN
-        if lang_key == "en"
-        else _TRANSITION_ROADSIGN_PATTERN
-    )
-    high_confidence = (
-        _HIGH_CONFIDENCE_SIGNALS_EN
-        if lang_key == "en"
-        else _HIGH_CONFIDENCE_SIGNALS
-    )
+    df: Counter[str] = Counter()
+    for tf in doc_tfs:
+        for term in tf:
+            df[term] += 1
 
-    def _find_transition_candidate(b: DiscussionBlock, from_idx: int) -> tuple[str, int, str] | None:
-        content = b.content
-        has_trans_pattern = bool(transition_pattern.search(content))
-        cands: list[tuple[str, int, str]] = []
+    if n_docs <= 3:
+        idf = {term: 1.0 for term in df}
+    else:
+        idf = {
+            term: math.log((n_docs - freq + 0.5) / (freq + 0.5) + 1.0)
+            for term, freq in df.items()
+        }
 
-        for idx in range(from_idx, len(items)):
-            seq = items[idx].seq
-            signals = item_signals[seq]
-            for sig in signals:
-                matched = (
-                    _match_token_in_text(sig, content)
-                    if lang_key == "en"
-                    else sig in content
-                )
-                if not matched:
+    queries = [_tokenize_for_bm25(it.title or "", lang=lang) for it in items]
+    query_sets = [set(q) for q in queries]
+    query_topic_df: Counter[str] = Counter()
+    for qs in query_sets:
+        for term in qs:
+            query_topic_df[term] += 1
+
+    matrix: list[list[float]] = []
+
+    for i in range(n_docs):
+        tf = doc_tfs[i]
+        dl = doc_lens[i]
+        row: list[float] = []
+        for qs in query_sets:
+            raw = 0.0
+            for term in qs:
+                f = tf.get(term, 0)
+                if f == 0:
                     continue
-                normalized_sig = sig.casefold() if lang_key == "en" else sig
-                if has_trans_pattern or normalized_sig in high_confidence:
-                    cands.append((seq, idx, sig))
+                term_idf = idf.get(term, 0.0)
+                denom = f + k1 * (1.0 - b + b * dl / max(avgdl, 1.0))
+                # 跨议题共享词按 1 / topic_df 平滑降权，突出各议题独占核心词
+                topic_weight = 1.0 / max(query_topic_df.get(term, 1), 1)
+                raw += topic_weight * term_idf * (f * (k1 + 1.0)) / max(denom, 1e-9)
+            # 饱和压缩至 [0, 3.0]
+            norm_score = 3.0 * raw / (raw + 2.5) if raw > 0 else 0.0
+            row.append(norm_score)
+        matrix.append(row)
 
-        if not cands:
-            return None
-        # 优先匹配专有度最高 (字长最长) 的路标，同长度优先最近未处理议题
-        cands.sort(key=lambda x: (len(x[2]), -x[1]), reverse=True)
-        return cands[0]
-
-    current_seq: str | None = None
-    current_idx = 0
-    assigned: dict[int, str | None] = {}
-    transitions: list[tuple[int, str, str, str, str]] = []
-
-    for b in blocks:
-        cand = _find_transition_candidate(b, current_idx)
-        if cand:
-            seq, idx, sig = cand
-            if seq != current_seq:
-                logger.debug(
-                    "[TRACK_B_ALIGN] 发现路标切换: 块 %d [%s %s] 命中信号 '%s' -> 切换至议题 %s",
-                    b.index, b.speaker, b.timestamp, sig, seq,
-                )
-                transitions.append((b.index, b.speaker, b.timestamp, sig, seq))
-                current_seq = seq
-                current_idx = idx + 1
-        assigned[b.index] = current_seq
-
-    if transitions:
-        trans_summary = " -> ".join(f"议题{t[4]}('{t[3]}')" for t in transitions)
-        logger.info(
-            "[AGENDA_ALIGN] Track B 路标识别完成: 命中 %d 处转场信号 (%s)",
-            len(transitions), trans_summary,
-        )
-
-    valid_agendas: list[ValidAgendaItem] = []
-
-    for it in items:
-        it_blocks = [b for b in blocks if assigned.get(b.index) == it.seq]
-        total_len = sum(len(b.content) for b in it_blocks)
-
-        # 过滤实质讨论不足或纯仪式过场项
-        if not it_blocks or total_len < 40:
-            continue
-        if is_trivial_ceremonial_item(it, it_blocks, lang=lang_key):
-            logger.info("[AGENDA_ALIGN] Track B 过滤仪式性过场议题: 《%s》", it.title)
-            continue
-
-        # 汇报人智能补全：若议程未列明汇报人，但标题中提取到了尊称角色 (如 何刚总致辞 -> 何刚)
-        presenters = list(it.presenters or [])
-        if not presenters:
-            m_lead = re.search(r"([\u4e00-\u9fa5]{1,4})(?:总|工|老师|主任|院长|博士|专家|主席)", it.title or "")
-            if m_lead:
-                presenters = [m_lead.group(1)]
-
-        start_idx = min(b.index for b in it_blocks)
-        end_idx = max(b.index for b in it_blocks)
-
-        valid_agendas.append(
-            ValidAgendaItem(
-                seq=it.seq,
-                title=it.title,
-                presenters=presenters,
-                start_index=start_idx,
-                end_index=end_idx,
-                matched_blocks=it_blocks,
-            )
-        )
-
-    return valid_agendas
+    return matrix
 
 
-# ── Track A: 基于主讲人与专名网络的对齐引擎 ──────────────────────────────────
+def _match_token(token: str, text: str) -> bool:
+    if not token or not text:
+        return False
+    if re.match(r"^[A-Za-z0-9_\-\.]+$", token):
+        return bool(re.search(rf"\b{re.escape(token)}\b", text, re.IGNORECASE))
+    return token.lower() in text.lower()
 
 
-def _align_by_named_speakers(
-    plan: AgendaPlan,
-    blocks: list[DiscussionBlock],
-    *,
-    lang: str = "zh",
-) -> list[ValidAgendaItem]:
-    """Track A: 面向具有明确主讲人的议程网络打分对齐."""
-    items = plan.items
-    lang_key = normalize_lang(lang)
+# ── 统一多信号融合对齐引擎 ───────────────────────────────────────────────────
 
-    item_features: list[dict[str, Any]] = []
-    for it in items:
-        tokens = extract_distinctive_tokens(it.title)
-        item_features.append({
-            "item": it,
-            "presenters": it.presenters or [],
-            "tokens": tokens,
-            "blocks": [],
-        })
-
-    for block in blocks:
-        # 主持人/MC 等中立枢纽人员控场时不因偶发词汇占有议题，保留作为串场或头尾保护
-        is_host = block.speaker in {"主持人", "MC", "会务", "评委", "现场发言人"}
-
-        best_idx = -1
-        best_score = 0.0
-
-        for idx, feat in enumerate(item_features):
-            score = 0.0
-            presenters = feat["presenters"]
-
-            # 1. 发言人完全或异体/拼音命中 (强主权: +5.0)
-            is_presenter = False
-            if block.speaker and presenters:
-                for p in presenters:
-                    if match_presenter_name(p, block.speaker) >= 0.8:
-                        score += 5.0
-                        is_presenter = True
-                        break
-
-            # 2. 正文中点名汇报人 (+2.0)
-            if not is_presenter and presenters:
-                for p in presenters:
-                    if p and p in block.content:
-                        score += 2.0
-                        break
-
-            # 3. 议题核心专名命中 (每命中一个专名 +2.0)
-            token_hits = 0
-            for tok in feat["tokens"]:
-                if _match_token_in_text(tok, block.content):
-                    score += 2.0
-                    token_hits += 1
-
-            # 阈值控制：若有明确主讲人且当前说话人不是主讲人，主持人仅在明确点名且有专名时才挂入；
-            # 其他非主讲人发言块需达到较高置信度 (>= 4.0)
-            if presenters and not is_presenter:
-                if is_host:
-                    # 主持人若未点名主讲人，坚决不占有议题
-                    score = 0.0
-                elif score < 4.0:
-                    score = 0.0
-
-            if score > best_score:
-                best_score = score
-                best_idx = idx
-
-        if best_idx != -1 and best_score >= 2.0:
-            item_features[best_idx]["blocks"].append(block)
-
-    valid_agendas: list[ValidAgendaItem] = []
-
-    for feat in item_features:
-        it: AgendaItemParsed = feat["item"]
-        matched_blocks: list[DiscussionBlock] = feat["blocks"]
-        total_len = sum(len(b.content) for b in matched_blocks)
-
-        if not matched_blocks or total_len < 40:
-            continue
-        if is_trivial_ceremonial_item(it, matched_blocks, lang=lang_key):
-            logger.info("[AGENDA_ALIGN] Track A 过滤仪式性过场议题: 《%s》", it.title)
-            continue
-
-        start_idx = min(b.index for b in matched_blocks)
-        end_idx = max(b.index for b in matched_blocks)
-
-        valid_agendas.append(
-            ValidAgendaItem(
-                seq=it.seq,
-                title=it.title,
-                presenters=list(it.presenters or []),
-                start_index=start_idx,
-                end_index=end_idx,
-                matched_blocks=matched_blocks,
-            )
-        )
-
-    return valid_agendas
-
-
-# ── 对齐总入口 (自适应双轨分流) ──────────────────────────────────────────────
+_NONE_BASELINE = 0.28
+_PENALTY_ENTER_TOPIC = 0.10
+_PENALTY_TO_NONE = float("inf")  # 真实场景下议题一旦开启，默认延续至下一个议题，不半途退回 None
+_PENALTY_SWITCH_EASY = 0.12
+_PENALTY_SWITCH_HARD = 0.38
+_EVIDENCE_THRESHOLD = 0.45
+_MIN_TOPIC_CHARS = 50
+_OVERVIEW_GUARD_RE = re.compile(
+    r"(?:今天有|以下|第一项|第二项|第三项|几个议题|主要议题|"
+    r"\b(?:today we have|following topics|first topic|second topic)\b)",
+    re.IGNORECASE,
+)
 
 
 def align_agenda_with_transcript(
@@ -681,27 +509,159 @@ def align_agenda_with_transcript(
     *,
     lang: str = "zh",
 ) -> list[ValidAgendaItem]:
-    """将既定议程与会议实录发言块进行双轨自适应对齐."""
-    if not plan or not plan.items or not transcript.strip():
+    """将既定议程与三类 ASR 实录通过 Emit 相关性得分 + Viterbi 全局序列解码进行对齐."""
+    if not plan or not plan.items or not (transcript or "").strip():
         return []
 
-    blocks = group_transcript_blocks(transcript)
-    if not blocks:
+    chunks = _build_semantic_chunks(transcript)
+    if not chunks:
         return []
 
-    track = _detect_alignment_track(plan, blocks)
-    logger.info(
-        "[AGENDA_ALIGN] 启动对齐引擎: track=%s (议题数=%d, 发言块=%d)",
-        track, len(plan.items), len(blocks),
-    )
+    lang_key = normalize_lang(lang)
+    items = plan.items
+    n_chunks = len(chunks)
+    n_topics = len(items)
+    none_state = n_topics
+    n_states = n_topics + 1
 
-    if track == "CONTENT":
-        valid_agendas = _align_by_topics_and_roadsigns(plan, blocks, lang=lang)
-    else:
-        valid_agendas = _align_by_named_speakers(plan, blocks, lang=lang)
+    item_tokens = [extract_distinctive_tokens(it.title, lang=lang_key) for it in items]
+    item_subwords = [_extract_subwords(toks, lang=lang_key) for toks in item_tokens]
 
-    # 按照现场实际开讲时序 (start_index) 排序
+    token_topic_df: Counter[str] = Counter()
+    for toks in item_tokens:
+        for tok in set(toks):
+            token_topic_df[tok] += 1
+
+    sub_topic_df: Counter[str] = Counter()
+    for sws in item_subwords:
+        for sw in set(sws):
+            sub_topic_df[sw] += 1
+
+    bm25_matrix = _compute_bm25_matrix(chunks, items, lang=lang_key)
+    roadsign_re = _TRANSITION_ROADSIGN_EN if lang_key == "en" else _TRANSITION_ROADSIGN_ZH
+
+    # ── 第一层：纯粹的发射得分 Emit(i, state)，不掺杂路标与惯性 ───────────────
+    emit = [[0.0] * n_states for _ in range(n_chunks)]
+
+    for i, chunk in enumerate(chunks):
+        for j, it in enumerate(items):
+            score = 0.0
+            presenters = it.presenters or []
+            presenter_hit = False
+
+            # 1. 汇报人姓名强锚点 (仅格式 1 有真实姓名时触发)
+            if chunk.is_named and presenters:
+                for p in presenters:
+                    if any(match_presenter_name(p, sp) >= 0.8 for sp in (chunk.speakers or [chunk.speaker])):
+                        score += 1.5
+                        presenter_hit = True
+                        break
+
+            # 2. 正文中点名汇报人 (格式 1/2/3 均生效)
+            if not presenter_hit and presenters:
+                if any(p and p in chunk.content for p in presenters):
+                    score += 0.6
+
+            # 3. 议题专有词与 4-gram 子词命中 (独占词 1.0，跨议题共享词 0.5/df)
+            tok_score = sum(
+                0.45 * (1.0 if (df := token_topic_df.get(tok, 1)) <= 1 else 0.5 / df)
+                for tok in item_tokens[j]
+                if _match_token(tok, chunk.content)
+            )
+            sub_score = sum(
+                0.20 * (1.0 if (df := sub_topic_df.get(sw, 1)) <= 1 else 0.5 / df)
+                for sw in item_subwords[j]
+                if _match_token(sw, chunk.content)
+            )
+            score += min(1.2, tok_score) + min(0.6, sub_score)
+
+            # 4. 动态 BM25 语义分归一化到 [0, 1.0]
+            score += bm25_matrix[i][j] / 3.0
+
+            emit[i][j] = score
+
+        # 开场“报菜名”总览保护：若短开头块同时高分命中多个议题，归入 None 状态
+        if (
+            len(chunk.content) < 120
+            and _OVERVIEW_GUARD_RE.search(chunk.content)
+            and sum(1 for j in range(n_topics) if emit[i][j] >= _EVIDENCE_THRESHOLD) >= 2
+        ):
+            for j in range(n_topics):
+                emit[i][j] = 0.0
+
+        emit[i][none_state] = _NONE_BASELINE
+
+    # ── 第二层：Viterbi 全局最优路径解码 ──────────────────────────────────────
+    dp = [[float("-inf")] * n_states for _ in range(n_chunks)]
+    back = [[0] * n_states for _ in range(n_chunks)]
+
+    for s in range(n_states):
+        dp[0][s] = emit[0][s]
+
+    for i in range(1, n_chunks):
+        speaker_changed = (
+            bool(chunks[i].speaker)
+            and bool(chunks[i - 1].speaker)
+            and chunks[i].speaker != chunks[i - 1].speaker
+        )
+        has_roadsign = bool(roadsign_re.search(chunks[i].content))
+        topic_switch_penalty = _PENALTY_SWITCH_EASY if (speaker_changed or has_roadsign) else _PENALTY_SWITCH_HARD
+
+        for cur_s in range(n_states):
+            best_val = float("-inf")
+            best_prev = 0
+            for prev_s in range(n_states):
+                if prev_s == cur_s:
+                    penalty = 0.0
+                elif cur_s == none_state:
+                    penalty = _PENALTY_TO_NONE
+                elif prev_s == none_state:
+                    penalty = _PENALTY_ENTER_TOPIC
+                else:
+                    penalty = topic_switch_penalty
+                val = dp[i - 1][prev_s] - penalty
+                if val > best_val:
+                    best_val = val
+                    best_prev = prev_s
+            dp[i][cur_s] = best_val + emit[i][cur_s]
+            back[i][cur_s] = best_prev
+
+    path = [0] * n_chunks
+    path[-1] = max(range(n_states), key=lambda s: dp[-1][s])
+    for i in range(n_chunks - 1, 0, -1):
+        path[i - 1] = back[i][path[i]]
+    assigned: list[int | None] = [None if s == none_state else s for s in path]
+
+    # 组装并按客观证据过滤未实质讨论的议题
+    valid_agendas: list[ValidAgendaItem] = []
+    for j, it in enumerate(items):
+        matched_indices = [i for i, a in enumerate(assigned) if a == j]
+        if not matched_indices:
+            continue
+        matched_blocks = [chunks[i] for i in matched_indices]
+        total_chars = sum(len(b.content) for b in matched_blocks)
+        has_strong_evidence = any(emit[i][j] >= _EVIDENCE_THRESHOLD for i in matched_indices)
+
+        if total_chars < _MIN_TOPIC_CHARS or not has_strong_evidence:
+            continue
+
+        valid_agendas.append(
+            ValidAgendaItem(
+                seq=it.seq,
+                title=it.title,
+                presenters=list(it.presenters or []),
+                start_index=min(matched_indices),
+                end_index=max(matched_indices),
+                matched_blocks=matched_blocks,
+            )
+        )
+
+    # 按现场实际开讲时序排序（支持议题乱序）
     valid_agendas.sort(key=lambda a: a.start_index)
+    logger.info(
+        "[AGENDA_ALIGN] Viterbi统一对齐完成: 议题数=%d, 有效议题=%d, 微块=%d",
+        n_topics, len(valid_agendas), n_chunks,
+    )
     return valid_agendas
 
 
@@ -723,34 +683,33 @@ def build_tagged_transcript_with_head_tail(
     all_blocks: list[DiscussionBlock],
     valid_agendas: list[ValidAgendaItem],
 ) -> str:
-    """按议题切片打标，同时物理保护首个议题前的开场白与末个议题后的会末定调."""
+    """按议题切片打标，保留开场背景、会末定调与中间未归类补充上下文（零静默丢弃）."""
     if not all_blocks:
         return ""
     if not valid_agendas:
         return "\n\n".join(_format_block(b) for b in all_blocks)
 
-    all_valid_indices: list[int] = []
-    for a in valid_agendas:
-        for b in a.matched_blocks:
-            all_valid_indices.append(b.index)
-
-    if not all_valid_indices:
+    matched_set = {
+        b.index
+        for a in valid_agendas
+        for b in a.matched_blocks
+    }
+    if not matched_set:
         return "\n\n".join(_format_block(b) for b in all_blocks)
 
-    min_start_idx = min(all_valid_indices)
-    max_end_idx = max(all_valid_indices)
+    min_start_idx = min(matched_set)
+    max_end_idx = max(matched_set)
 
     parts: list[str] = []
 
-    # 0. 现场审定的有效议题清单
+    # 0. 有效议题清单
     checklist_lines = [
-        f"{i+1}. 议题：{a.title}（汇报人：{'、'.join(a.presenters) or '未指定'}）"
+        f"{i + 1}. 议题：{a.title}（汇报人：{'、'.join(a.presenters) or '未指定'}）"
         for i, a in enumerate(valid_agendas)
     ]
-    if checklist_lines:
-        parts.append("【现场审定的有效议题清单】：\n" + "\n".join(checklist_lines))
+    parts.append("【现场审定的有效议题清单】：\n" + "\n".join(checklist_lines))
 
-    # 1. 头部保护：开场白与背景
+    # 1. 头部保护
     head_blocks = [b for b in all_blocks if b.index < min_start_idx]
     if head_blocks:
         head_text = "\n\n".join(_format_block(b) for b in head_blocks).strip()
@@ -767,7 +726,17 @@ def build_tagged_transcript_with_head_tail(
             f"{item_text}"
         )
 
-    # 3. 尾部保护：会末定调
+    # 3. 中间未归类补充上下文（零丢失兜底）
+    mid_unassigned = [
+        b for b in all_blocks
+        if min_start_idx <= b.index <= max_end_idx and b.index not in matched_set
+    ]
+    if mid_unassigned:
+        mid_text = "\n\n".join(_format_block(b) for b in mid_unassigned).strip()
+        if mid_text:
+            parts.append(f"════════════════════════════════════════\n【补充讨论与背景上下文】：\n{mid_text}")
+
+    # 4. 尾部保护
     tail_blocks = [b for b in all_blocks if b.index > max_end_idx]
     if tail_blocks:
         tail_text = "\n\n".join(_format_block(b) for b in tail_blocks).strip()
@@ -786,7 +755,7 @@ def process_agenda_for_minutes(
     *,
     lang: str = "zh",
 ) -> AgendaProcessResult:
-    """提取有效讨论议题，并生成带头尾保护的打标实录 (纯 Python, 零 LLM 调用)."""
+    """提取有效讨论议题，并生成带头尾与兜底保护的打标实录 (纯 Python, 零 LLM 调用)."""
     t = (transcript or "").strip()
     if not t or (not agenda and agenda != 0):
         return AgendaProcessResult(
@@ -803,6 +772,7 @@ def process_agenda_for_minutes(
             tagged_transcript=transcript or "",
         )
 
+    chunks = _build_semantic_chunks(t)
     valid_agendas = align_agenda_with_transcript(plan, t, lang=lang)
     if not valid_agendas:
         logger.info("[AGENDA] 实录中未对齐到任何实质讨论的有效议题，降级为普通纪要")
@@ -812,8 +782,7 @@ def process_agenda_for_minutes(
             tagged_transcript=transcript or "",
         )
 
-    all_blocks = group_transcript_blocks(t)
-    tagged = build_tagged_transcript_with_head_tail(all_blocks, valid_agendas)
+    tagged = build_tagged_transcript_with_head_tail(chunks, valid_agendas)
     return AgendaProcessResult(
         has_valid_agenda=True,
         valid_agendas=valid_agendas,

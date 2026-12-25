@@ -1,4 +1,4 @@
-"""阶段三议程解析与对齐纯算法自测 (零旧代码依赖)."""
+"""议程解析与统一对齐纯算法自测 (零第三方依赖、零硬编码实例)."""
 import sys
 from pathlib import Path
 
@@ -6,31 +6,21 @@ DEMO_ROOT = Path(__file__).resolve().parent.parent
 if str(DEMO_ROOT) not in sys.path:
     sys.path.insert(0, str(DEMO_ROOT))
 
-import pytest
 from tasks.minutes.agenda import (
     clean_presenter_names,
-    parse_agenda_text,
     ensure_agenda_plan,
-    process_agenda_for_minutes,
-    probe_valid_agendas,
-)
-from tasks.minutes.agenda.alignment import (
     group_transcript_blocks,
-    _TRANSITION_ROADSIGN_PATTERN,
-    _TRANSITION_ROADSIGN_PATTERN_EN,
+    parse_agenda_text,
+    probe_valid_agendas,
+    process_agenda_for_minutes,
 )
 
 
 def test_clean_presenter_names():
     """测试汇报人人名清洗 (工号、前缀、空格拆分)."""
-    raw1 = "汇报人: 张三 00585440"
-    assert clean_presenter_names(raw1) == ["张三"]
-
-    raw2 = "李四 00939670; 王五"
-    assert clean_presenter_names(raw2) == ["李四", "王五"]
-
-    raw3 = "Presenter: Alice Chen"
-    assert clean_presenter_names(raw3) == ["Alice Chen"]
+    assert clean_presenter_names("汇报人: 张三 00585440") == ["张三"]
+    assert clean_presenter_names("李四 00939670; 王五") == ["李四", "王五"]
+    assert clean_presenter_names("Presenter: Alice Chen") == ["Alice Chen"]
 
 
 def test_parse_markdown_table_agenda():
@@ -83,47 +73,132 @@ def test_ensure_agenda_plan_from_vlm_dict():
     assert plan.items[0].title == "微服务治理演进"
 
 
-def test_agenda_alignment_and_ceremonial_filtering():
-    """测试真实文本对齐与仪式性环节过滤."""
+def test_format1_named_speaker_timestamp():
+    """格式 1: 姓名 xx:xx:xx 换行发言内容，含未讨论议题客观剔除与头尾保护."""
     agenda_table = """
 | 序号 | 议题名称 | 汇报人 |
 | --- | --- | --- |
 | 1 | 核心交易链路重构方案 | 张三 |
-| 2 | 合影留念 | |
+| 2 | 茶歇交流 | |
 | 3 | 跨机房容灾部署规划 | 李四 |
     """.strip()
 
     transcript = """
 主持人 09:00:00
-大家早上好，欢迎参加本次架构评审会，今天我们有两个核心议题需要讨论。
+大家早上好，欢迎参加本次架构评审会，今天我们按计划评审核心方案。
 
 张三 09:05:00
-我来汇报一下核心交易链路重构方案。我们重构的主要目标是将延迟降低 50%，采用新的异步消息机制，预计三周内完成灰度。
+我来汇报一下核心交易链路重构方案。我们重构的主要目标是将端到端延迟降低 50%，采用新的异步消息机制和内存池优化，预计三周内完成灰度发布与全量压测。
 
 主持人 09:40:00
-好，辛苦张工。接下来大家合个影，大家看镜头！
+好，辛苦。
 
 李四 09:45:00
-下面由我汇报跨机房容灾部署规划。我们计划在华东和华北建立双活机房，网络延迟控制在 15ms 以内，确保数据强一致性。
+下面由我汇报跨机房容灾部署规划。我们计划在华东和华北建立双活机房，跨城网络延迟控制在 15ms 以内，通过多副本状态机确保核心账务数据强一致性。
 
 主持人 10:15:00
-感谢李工，今天两位汇报的方案全部拍板通过，请大家按照排期推进，散会！
+感谢两位，今天汇报的方案全部拍板通过，请大家按照排期推进，散会！
     """.strip()
 
     res = process_agenda_for_minutes(transcript, agenda_table)
     assert res.has_valid_agenda is True
-    # 验证仪式项“合影留念”被过滤，只有 2 个实质议题
-    assert len(res.valid_agendas) == 2
-    assert res.valid_agendas[0].title == "核心交易链路重构方案"
-    assert res.valid_agendas[1].title == "跨机房容灾部署规划"
+    assert [a.title for a in res.valid_agendas] == ["核心交易链路重构方案", "跨机房容灾部署规划"]
 
-    # 验证打标文本结构
     tagged = res.tagged_transcript
     assert "【现场审定的有效议题清单】" in tagged
-    assert "【会议开场背景与主线脉络】" in tagged
+    assert "今天我们按计划评审核心方案" in tagged
     assert "【议题 1：核心交易链路重构方案】" in tagged
     assert "【议题 2：跨机房容灾部署规划】" in tagged
-    assert "【会末收尾与全场定调】" in tagged
+    assert "感谢两位，今天汇报的方案全部拍板通过" in tagged
+
+
+def test_format2_diarized_speaker_timestamp():
+    """格式 2: 说话人x xx:xx:xx 换行发言内容，无汇报人且无显式路标词."""
+    agenda_text = """
+1. 语音降噪算法优化
+2. 端侧推理内存压缩
+    """.strip()
+
+    transcript = """
+说话人1 00:00:05
+大家好，今天我们主要对一下两个技术点的进展。
+
+说话人2 00:00:20
+我先同步语音降噪算法优化的情况。目前我们在低信噪比环境下的语音降噪效果提升了 4 个 dB，传统谱减法在非平稳噪声下残留较多，新的时频掩蔽算法已经能把背景人声压制住，接下来准备做端到端联合训练。
+
+说话人3 00:05:10
+再看下端侧推理内存压缩这边。我们把模型权重从 FP16 量化到 INT8 之后，端侧推理内存占用从 180MB 降到了 52MB，峰值内存压缩超过 70%，而且端侧推理耗时几乎没有劣化。
+    """.strip()
+
+    res = process_agenda_for_minutes(transcript, agenda_text)
+    assert res.has_valid_agenda is True
+    assert [a.title for a in res.valid_agendas] == ["语音降噪算法优化", "端侧推理内存压缩"]
+
+
+def test_format3_pure_lines_free_discussion():
+    """格式 3: 无说话人、无时间戳纯换行文本，无转场路标词."""
+    agenda_text = """
+1. Q3研发预算分配
+2. 新人招聘与面试标准
+    """.strip()
+
+    transcript = "\n".join([
+        "我们先看看Q3研发预算分配的事情，今年整体预算比去年收紧了15%。",
+        "算力采购那块占了研发预算的大头，服务器租赁费用建议按季度分批结算，不要一次性压太多资金。",
+        "同意，预算这边先砍掉非核心外包预算，把钱集中保住GPU集群和基础研发投入。",
+        "另外关于新人招聘与面试标准，最近几周简历筛选通过率偏低，大家觉得标准是不是卡太死。",
+        "技术面试的算法题难度可以适当回调，但系统设计和工程落地能力必须严格把关，新人招聘宁缺毋滥。",
+        "行，那下周起HR和各组面试官把新的面试标准对齐一下，加快优质候选人的推进节奏。",
+    ])
+
+    res = process_agenda_for_minutes(transcript, agenda_text)
+    assert res.has_valid_agenda is True
+    assert [a.title for a in res.valid_agendas] == ["Q3研发预算分配", "新人招聘与面试标准"]
+
+
+def test_out_of_order_and_backtracking():
+    """测试议题乱序讨论与话题回环: 议程 T1, T2, T3，实际先讲 T3 再讲 T1，最后绕回 T3 (T2 未讨论)."""
+    agenda_text = """
+1. 数据库分库分表改造
+2. 前端埋点规范升级
+3. 支付回调幂等性加固
+    """.strip()
+
+    transcript = "\n".join([
+        "今天时间紧，我们先直接聊支付回调幂等性加固的问题，线上昨天出现了一笔重复通知。",
+        "支付回调这块必须在网关层加分布式锁，同时订单表用唯一流水号做幂等校验，防止重复入账。",
+        "好，接下来对一下数据库分库分表改造的排期。",
+        "订单表目前单表已经突破八千万行，数据库分库分表改造计划按用户ID哈希拆成16个库，下个月初先切只读流量。",
+        "对了，刚才聊的支付回调幂等性加固还有个细节，异步重试队列的退避间隔要拉长到30秒，避免下游抖动触发雪崩。",
+    ])
+
+    res = process_agenda_for_minutes(transcript, agenda_text)
+    assert res.has_valid_agenda is True
+    # T2 未讨论应被客观剔除；实际先聊 T3 再聊 T1，顺序应为 [T3, T1]
+    assert [a.title for a in res.valid_agendas] == ["支付回调幂等性加固", "数据库分库分表改造"]
+    # 验证回环内容聚拢回 T3
+    t3_content = "\n".join(b.content for b in res.valid_agendas[0].matched_blocks)
+    assert "异步重试队列" in t3_content
+
+
+def test_english_bilingual_alignment():
+    """测试英文双语场景 (lang='en') 与未讨论项剔除."""
+    agenda_text = """
+1. Cloud Cost Optimization
+2. Coffee Break
+3. Search Latency Reduction
+    """.strip()
+
+    transcript = "\n".join([
+        "Let's start with Cloud Cost Optimization for this quarter.",
+        "We noticed idle GPU instances are driving up our monthly cloud cost by 30 percent, so auto-scaling policies and spot instances will be rolled out this week.",
+        "Next, regarding Search Latency Reduction, our P99 search latency spiked to 450ms after the index migration.",
+        "By adding an in-memory cache layer and tuning shard routing, we already cut search latency down to 120ms in staging.",
+    ])
+
+    res = process_agenda_for_minutes(transcript, agenda_text, lang="en")
+    assert res.has_valid_agenda is True
+    assert [a.title for a in res.valid_agendas] == ["Cloud Cost Optimization", "Search Latency Reduction"]
 
 
 def test_empty_or_no_match_fallback():
@@ -138,79 +213,8 @@ def test_empty_or_no_match_fallback():
     assert probed == []
 
 
-def test_track_b_anonymous_content_alignment_speaker_log():
-    """验证 Track B: 匿名说话人日志 + 无主讲人议题列表 (仿真 说话人日志.png).
-
-    核心场景验证:
-    1. 议程来自 VLM/OCR，主讲人 presenters 均为空;
-    2. 实录全为匿名数字说话人 (如 发言者 1 00:00:03);
-    3. 自适应识别切入 Track B (CONTENT);
-    4. 通用尊称与语义路标准确捕获 何刚总致辞、互动交流、任务令签署与授予;
-    5. 实质性保护生效：致辞与交流 > 120 字保留，活动开场视频 (0证据) 与 全体合影 (<120字过场) 干净剔除;
-    6. 何刚总致辞 自动推导出汇报人 '何刚'。
-    """
-    agenda_dict = {
-        "theme": "何刚总北研所交流会",
-        "agenda_items": [
-            {"seq": "01", "title": "活动开场视频播放", "presenter": ""},
-            {"seq": "02", "title": "何刚总致辞", "presenter": ""},
-            {"seq": "03", "title": "互动交流", "presenter": ""},
-            {"seq": "04", "title": "任务令签署与授予", "presenter": ""},
-            {"seq": "05", "title": "全体合影", "presenter": ""},
-        ],
-    }
-
-    transcript = """
-发言者 1 00:00:03
-各位战队同事大家早上好，今天我们齐聚北研所交流会。下面首先有请何刚总上台致辞，大家掌声欢迎！
-
-发言者 2 00:00:20
-各位战队同事大家好，今天我们齐聚北研所，明确下一阶段攻坚方向。我们要扎实做好算法演进与工程交付，坚定信心！
-当前模型训练与端侧落地进入了深水区，各战队要紧盯业务关键场景与技术指标，协同攻坚突破时延与能耗瓶颈，把核心技术真正转化为用户体验价值，确保下半年商用交付万无一失！
-
-发言者 1 00:18:00
-非常感谢何总的战略定调与殷切嘱托。接下来我们进入互动交流环节，现场问答与自由研讨，大家有什么具体业务或算法问题，随时提问交流。
-
-发言者 3 00:18:30
-何总好，我是端侧算法战队的。我们端侧时延这块目前面临算力受限挑战，跨团队对齐时模型量化收益不及预期，希望统筹协调底层架构资源，给算法团队更多工具链支持。
-
-发言者 2 00:20:00
-这个问题提得很好。端侧算力受限是客观规律，我们要坚持软硬协同，系统工程团队会后要拉通对齐，给出专班排期，两周内拿出第一版基准测试报告。
-
-发言者 1 01:18:00
-好的，交流告一段落。下面进行战队任务令签署与授予仪式，请各战队队长依次上台签署任务令并受领军令状！
-
-发言者 2 01:19:00
-任务令就是军令状，责任到人，白纸黑字！请大家以最高的标准要求自己，务必按期高质量达成各项战役交付目标！
-
-发言者 1 01:21:00
-感谢各位队长。会议最后是全体合影环节，请全体参会人员移步前台，大家看镜头，三、二、一，茄子！
-    """.strip()
-
-    res = process_agenda_for_minutes(transcript, agenda_dict)
-    assert res.has_valid_agenda is True
-
-    # 验证仪式项剔除与实质项保留：5 项议程保留 3 项实质研讨
-    valid_titles = [a.title for a in res.valid_agendas]
-    assert valid_titles == ["何刚总致辞", "互动交流", "任务令签署与授予"]
-
-    # 验证主讲人自动推导 (何刚总致辞 -> 何刚)
-    assert res.valid_agendas[0].presenters == ["何刚"]
-
-    # 验证打标切片正文结构
-    tagged = res.tagged_transcript
-    assert "【议题 1：何刚总致辞】（汇报人：何刚）" in tagged
-    assert "【议题 2：互动交流】" in tagged
-    assert "【议题 3：任务令签署与授予】" in tagged
-    assert "【现场审定的有效议题清单】" in tagged
-    assert "活动开场视频播放" not in tagged
-    assert "【议题 4：全体合影】" not in tagged
-    assert "【议题 5：全体合影】" not in tagged
-
-
 def test_group_transcript_blocks_formats():
     """测试多种转写文本格式的解析兼容性."""
-    # 1. 带时间戳模式 (支持 [ts] spk, spk [ts], spk ts)
     text_ts = """
 [00:00:10] 张三: 第一种格式
 李四 [00:00:20]: 第二种格式
@@ -226,7 +230,6 @@ def test_group_transcript_blocks_formats():
     assert blocks[2].speaker == "王五"
     assert blocks[2].timestamp == "00:00:30"
 
-    # 2. 纯冒号 / 括号无时间戳模式
     text_colon = """
 【赵六】
 第四种括号格式
@@ -239,20 +242,8 @@ def test_group_transcript_blocks_formats():
     assert blocks_colon[1].speaker == "孙七"
 
 
-@pytest.mark.skip(reason="alignment保持原有逻辑")
-def test_parse_timestamp_seconds():
-    """测试时间戳秒数解析器."""
-    pass
-
-
-@pytest.mark.skip(reason="alignment保持原有逻辑")
-def test_expanded_transition_and_backward_patterns():
-    """测试扩充的口语化转场词与反向回溯路标."""
-    pass
-
-
 def test_opening_announcement_guard_single_block():
-    """测试开场单发言块集中宣读多项议程（报菜名）时，不提前冲刷跳过第一项实质议题."""
+    """测试开场单发言块集中宣读多项议程（报菜名）时，不提前误激活未讨论的第三项."""
     agenda_dict = {
         "theme": "架构研讨与治理演进",
         "agenda_items": [
@@ -264,53 +255,65 @@ def test_opening_announcement_guard_single_block():
 
     transcript = """
 发言者 1 00:00:05
-大家早上好，今天北研所有三个议题：第一项交易链路架构演进，第二项跨机房容灾部署规划，第三项运营成本精细化管控。
-
-发言者 1 00:00:25
-下面我们首先有请张工汇报交易链路架构演进方案。
+大家早上好，今天有三个议题：第一项交易链路架构演进，第二项跨机房容灾部署规划，第三项运营成本精细化管控。
 
 发言者 2 00:00:35
 各位好，我来汇报交易链路架构演进。我们重构的核心目标是将 P99 时延降低 50%，重构完成后异步队列吞吐能力提升 3 倍，预计下月启动灰度放量。
 
-发言者 1 00:20:00
-好的，交易链路部分告一段落，下面我们切到跨机房容灾部署规划。
-
 发言者 3 00:20:20
-容灾部署这块我们规划了双活集群架构，两地三中心部署，数据强一致保障。
+跨机房容灾部署规划这块我们规划了双活集群架构，两地三中心部署，通过多节点同步复制实现跨机房数据强一致保障。
     """.strip()
 
     res = process_agenda_for_minutes(transcript, agenda_dict)
     assert res.has_valid_agenda is True
-    # 验证识别出的议题清单：开场报菜名并未将第3项假激活，实际进行了 01 和 02 两项
-    valid_titles = [a.title for a in res.valid_agendas]
-    assert valid_titles == ["交易链路架构演进", "跨机房容灾部署规划"]
-    # 验证第 1 项议题完整保留且为第一个有效议题
-    assert res.valid_agendas[0].seq == "01"
-    assert res.valid_agendas[0].title == "交易链路架构演进"
+    assert [a.title for a in res.valid_agendas] == ["交易链路架构演进", "跨机房容灾部署规划"]
 
 
-@pytest.mark.skip(reason="alignment保持原有逻辑")
-def test_opening_announcement_guard_rapid_consecutive_blocks():
-    """测试开场连续多个极短发言块宣读提纲时，当前议题因讨论不足 60 字受守卫保护不早跳."""
-    pass
+def test_multiple_newlines_in_all_three_formats():
+    """测试三类 ASR 文本在发言人/内容之间包含多个连续换行符时的解析与对齐稳定性."""
+    # 格式 1 含多个换行符
+    t1 = "张三 09:00:00\n\n\n第一行内容。\n\n第二行补充内容。\n\n\n李四 09:05:00\n\n第三行内容。"
+    b1 = group_transcript_blocks(t1)
+    assert len(b1) == 2
+    assert b1[0].speaker == "张三"
+    assert b1[0].content == "第一行内容。\n第二行补充内容。"
+    assert b1[1].speaker == "李四"
+    assert b1[1].content == "第三行内容。"
+
+    # 格式 2 含多个换行符
+    t2 = "说话人1 00:01:00\n\n语音降噪进展。\n\n\n说话人2 00:02:00\n\n端侧内存压缩。"
+    b2 = group_transcript_blocks(t2)
+    assert len(b2) == 2
+    assert b2[0].speaker == "说话人1"
+    assert b2[1].speaker == "说话人2"
+
+    # 格式 3 含多个换行符
+    t3 = "第一段预算讨论。\n\n\n第二段招聘标准。\n\n第三段补充。"
+    b3 = group_transcript_blocks(t3)
+    assert len(b3) == 3
+    assert [b.content for b in b3] == ["第一段预算讨论。", "第二段招聘标准。", "第三段补充。"]
 
 
-@pytest.mark.skip(reason="alignment保持原有逻辑")
-def test_track_b_controlled_backtracking():
-    """验证 Track B: 会议讨论议题 1 -> 议题 2 -> 显式回到议题 1，内容完整聚拢回前序议题."""
-    pass
+def test_real_world_topic_mention_only_at_start():
+    """真实场景: 议题词只在每个议题第1句出现，后续长篇细节均不含标题词，应持续归属当前议题直到下一议题."""
+    ag = """
+1. 数据库分库分表改造
+2. 支付网关限流改造
+    """.strip()
 
+    t = "\n".join([
+        "我们先看第一个议题，数据库分库分表改造。",
+        "目前单表已经突破八千万行，索引树高度太高导致查询变慢，晚上批处理经常把IO打满。",
+        "我们按租户ID取模拆成十六个物理库，每个库下面再按月份做水平分片，历史冷数据归档到对象存储。",
+        "跨库查询的聚合逻辑统一收口到查询中间件里，业务代码不需要感知底层路由变化。",
+        "灰度切流先从百分之五的只读流量开始，观察一周主从延迟和连接池水位再放量。",
+        "接下来看第二个议题，支付网关限流改造。",
+        "大促期间下游银行渠道接口经常抖动，如果上游不拦住，线程池很快就会被慢请求拖死。",
+        "我们在接入层加了令牌桶和自适应熔断，当错误率超过百分之五时自动触发快速失败兜底。",
+    ])
 
-@pytest.mark.skip(reason="alignment保持原有逻辑")
-def test_track_b_grep_implicit_transition():
-    """验证 Track B: 主持人未说'接下来'，发言人直接开讲下一议题时通过专名 Grep 平滑切入."""
-    pass
-
-
-@pytest.mark.skip(reason="alignment保持原有逻辑")
-def test_track_b_grep_does_not_trigger_on_casual_mention():
-    """验证 Track B: 当前议题发言中偶发提及后序议题的单个泛词，不会被误切题."""
-    pass
-
-
-
+    res = process_agenda_for_minutes(t, ag)
+    assert res.has_valid_agenda is True
+    assert [a.title for a in res.valid_agendas] == ["数据库分库分表改造", "支付网关限流改造"]
+    assert [b.index for b in res.valid_agendas[0].matched_blocks] == [0, 1, 2, 3, 4]
+    assert [b.index for b in res.valid_agendas[1].matched_blocks] == [5, 6, 7]

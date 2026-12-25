@@ -224,6 +224,7 @@ async def stream_minutes_agent(
     agenda_result = process_agenda_for_minutes(
         transcript=transcript,
         agenda=agenda_source,
+        lang=lang,
     )
     is_agenda = agenda_result.has_valid_agenda
     valid_agendas = agenda_result.valid_agendas
