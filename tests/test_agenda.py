@@ -335,3 +335,26 @@ def test_real_world_topic_mention_only_at_start():
     assert [a.title for a in res.valid_agendas] == ["数据库分库分表改造", "支付网关限流改造"]
     assert [b.index for b in res.valid_agendas[0].matched_blocks] == [0, 1, 2, 3, 4]
     assert [b.index for b in res.valid_agendas[1].matched_blocks] == [5, 6, 7]
+
+
+def test_embedding_relative_semantic_bridge():
+    """验证加入 sim_matrix 相对语义分后，即使正文与议题零字面重合也能准确切分."""
+    ag = "1. 核心功能研发进度评估\n2. 上线风险评估与备用方案"
+    t = "\n".join([
+        "后台接口大概七七八八了，本周内联调完，6月30号一定能封版交付。",
+        "没问题，就是研发这几天需要加点班把核心模块的单测和回归用例补齐。",
+        "如果到时候服务器扛不住大促期间的高并发流量，出现雪崩该怎么办？",
+        "我这周五之前安排一次全链路压测，同时提前做好网关限流和熔断降级。",
+    ])
+    # 纯字面零重合时，传入模拟的 BGE-M3 余弦相似度矩阵
+    sim_matrix = [
+        [0.54, 0.44],
+        [0.53, 0.45],
+        [0.43, 0.56],
+        [0.44, 0.55],
+    ]
+    res = process_agenda_for_minutes(t, ag, sim_matrix=sim_matrix)
+    assert res.has_valid_agenda is True
+    assert [a.title for a in res.valid_agendas] == ["核心功能研发进度评估", "上线风险评估与备用方案"]
+    assert [b.index for b in res.valid_agendas[0].matched_blocks] == [0, 1]
+    assert [b.index for b in res.valid_agendas[1].matched_blocks] == [2, 3]

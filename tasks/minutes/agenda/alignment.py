@@ -22,6 +22,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
+from .embedding import aembed_texts, cosine_similarity_matrix
 from .parser import (
     AgendaItemParsed,
     AgendaPlan,
@@ -70,8 +71,8 @@ class AgendaProcessResult:
 
 # ── 三类 ASR 文本解析与自适应微块聚合 ────────────────────────────────────────
 
-_CHUNK_TARGET_CHARS = 100
-_CHUNK_MAX_CHARS = 250
+_CHUNK_TARGET_CHARS = 250
+_CHUNK_MAX_CHARS = 400
 _SHORT_MEETING_CHARS = 800
 
 # 精确匹配 "姓名/说话人x xx:xx:xx" 独立头部行（排除含句末标点的普通正文）
@@ -495,7 +496,10 @@ _PENALTY_TO_NONE = float("inf")  # 真实场景下议题一旦开启，默认延
 _PENALTY_SWITCH_EASY = 0.12
 _PENALTY_SWITCH_HARD = 0.38
 _EVIDENCE_THRESHOLD = 0.45
+_STRONG_EVIDENCE_THRESHOLD = 0.90
 _MIN_TOPIC_CHARS = 50
+_SHORT_DECISION_CHARS = 25
+_SEM_FLOOR = 0.42
 _OVERVIEW_GUARD_RE = re.compile(
     r"(?:今天有|以下|第一项|第二项|第三项|几个议题|主要议题|"
     r"\b(?:today we have|following topics|first topic|second topic)\b)",
@@ -503,18 +507,15 @@ _OVERVIEW_GUARD_RE = re.compile(
 )
 
 
-def align_agenda_with_transcript(
+def _align_chunks_with_viterbi(
     plan: AgendaPlan,
-    transcript: str,
+    chunks: list[DiscussionBlock],
     *,
+    sim_matrix: list[list[float]] | None = None,
     lang: str = "zh",
 ) -> list[ValidAgendaItem]:
-    """将既定议程与三类 ASR 实录通过 Emit 相关性得分 + Viterbi 全局序列解码进行对齐."""
-    if not plan or not plan.items or not (transcript or "").strip():
-        return []
-
-    chunks = _build_semantic_chunks(transcript)
-    if not chunks:
+    """统一核心对齐器：融合精确锚点、BM25 与可选 Embedding 相对语义分 + Viterbi 全局解码."""
+    if not plan or not plan.items or not chunks:
         return []
 
     lang_key = normalize_lang(lang)
@@ -540,10 +541,23 @@ def align_agenda_with_transcript(
     bm25_matrix = _compute_bm25_matrix(chunks, items, lang=lang_key)
     roadsign_re = _TRANSITION_ROADSIGN_EN if lang_key == "en" else _TRANSITION_ROADSIGN_ZH
 
+    # 若有向量相似度矩阵，计算每个块的参考均值（单议题时取全场均值，多议题时取块内均值）
+    has_sim = bool(sim_matrix) and len(sim_matrix) == n_chunks
+    single_topic_mean = (
+        sum(row[0] for row in sim_matrix) / n_chunks
+        if has_sim and n_topics == 1
+        else 0.0
+    )
+
     # ── 第一层：纯粹的发射得分 Emit(i, state)，不掺杂路标与惯性 ───────────────
     emit = [[0.0] * n_states for _ in range(n_chunks)]
 
     for i, chunk in enumerate(chunks):
+        chunk_sim_mean = (
+            (single_topic_mean if n_topics == 1 else sum(sim_matrix[i]) / n_topics)
+            if has_sim
+            else 0.0
+        )
         for j, it in enumerate(items):
             score = 0.0
             presenters = it.presenters or []
@@ -577,6 +591,12 @@ def align_agenda_with_transcript(
 
             # 4. 动态 BM25 语义分归一化到 [0, 1.0]
             score += bm25_matrix[i][j] / 3.0
+
+            # 5. Embedding 相对语义优势分 (0 ~ 1.2)，以 max(块均值, _SEM_FLOOR) 为基准防止低分闲聊假激活
+            if has_sim:
+                base_sim = max(chunk_sim_mean, _SEM_FLOOR)
+                rel_sem = min(1.2, max(0.0, (sim_matrix[i][j] - base_sim) * 10.0))
+                score += rel_sem
 
             emit[i][j] = score
 
@@ -640,9 +660,11 @@ def align_agenda_with_transcript(
             continue
         matched_blocks = [chunks[i] for i in matched_indices]
         total_chars = sum(len(b.content) for b in matched_blocks)
-        has_strong_evidence = any(emit[i][j] >= _EVIDENCE_THRESHOLD for i in matched_indices)
+        max_emit = max(emit[i][j] for i in matched_indices)
 
-        if total_chars < _MIN_TOPIC_CHARS or not has_strong_evidence:
+        is_regular = total_chars >= _MIN_TOPIC_CHARS and max_emit >= _EVIDENCE_THRESHOLD
+        is_short_strong = total_chars >= _SHORT_DECISION_CHARS and max_emit >= _STRONG_EVIDENCE_THRESHOLD
+        if not (is_regular or is_short_strong):
             continue
 
         valid_agendas.append(
@@ -659,10 +681,60 @@ def align_agenda_with_transcript(
     # 按现场实际开讲时序排序（支持议题乱序）
     valid_agendas.sort(key=lambda a: a.start_index)
     logger.info(
-        "[AGENDA_ALIGN] Viterbi统一对齐完成: 议题数=%d, 有效议题=%d, 微块=%d",
-        n_topics, len(valid_agendas), n_chunks,
+        "[AGENDA_ALIGN] Viterbi统一对齐完成: 议题数=%d, 有效议题=%d, 微块=%d, embedding=%s",
+        n_topics, len(valid_agendas), n_chunks, "on" if has_sim else "off",
     )
     return valid_agendas
+
+
+def align_agenda_with_transcript(
+    plan: AgendaPlan,
+    transcript: str,
+    *,
+    lang: str = "zh",
+    sim_matrix: list[list[float]] | None = None,
+) -> list[ValidAgendaItem]:
+    """同步对齐入口 (支持传入预计算的 sim_matrix；默认零网络调用走本地打分 + Viterbi)."""
+    if not plan or not plan.items or not (transcript or "").strip():
+        return []
+    chunks = _build_semantic_chunks(transcript)
+    return _align_chunks_with_viterbi(plan, chunks, sim_matrix=sim_matrix, lang=lang)
+
+
+async def aalign_agenda_with_transcript(
+    plan: AgendaPlan,
+    transcript: str,
+    *,
+    lang: str = "zh",
+    chunk_vecs: list[list[float]] | None = None,
+) -> list[ValidAgendaItem]:
+    """异步对齐入口：并发调用 .env 配置的 Embedding 模型计算相对语义，异常时自动降级."""
+    if not plan or not plan.items or not (transcript or "").strip():
+        return []
+    chunks = _build_semantic_chunks(transcript)
+    if not chunks:
+        return []
+
+    topic_texts = [
+        f"{it.title}（{'、'.join(it.presenters)}）" if it.presenters else it.title
+        for it in plan.items
+    ]
+    if chunk_vecs is not None and len(chunk_vecs) == len(chunks):
+        topic_vecs = await aembed_texts(topic_texts)
+    else:
+        import asyncio
+        c_texts = [c.content for c in chunks]
+        chunk_vecs, topic_vecs = await asyncio.gather(
+            aembed_texts(c_texts),
+            aembed_texts(topic_texts),
+        )
+
+    sim_matrix = (
+        cosine_similarity_matrix(chunk_vecs, topic_vecs)
+        if chunk_vecs and topic_vecs
+        else None
+    )
+    return _align_chunks_with_viterbi(plan, chunks, sim_matrix=sim_matrix, lang=lang)
 
 
 # ── 打标实录构建 ─────────────────────────────────────────────────────────────
@@ -754,8 +826,9 @@ def process_agenda_for_minutes(
     agenda: AgendaPlan | dict[str, Any] | str = "",
     *,
     lang: str = "zh",
+    sim_matrix: list[list[float]] | None = None,
 ) -> AgendaProcessResult:
-    """提取有效讨论议题，并生成带头尾与兜底保护的打标实录 (纯 Python, 零 LLM 调用)."""
+    """同步入口：提取有效讨论议题并生成带头尾与兜底保护的打标实录."""
     t = (transcript or "").strip()
     if not t or (not agenda and agenda != 0):
         return AgendaProcessResult(
@@ -773,7 +846,49 @@ def process_agenda_for_minutes(
         )
 
     chunks = _build_semantic_chunks(t)
-    valid_agendas = align_agenda_with_transcript(plan, t, lang=lang)
+    valid_agendas = _align_chunks_with_viterbi(plan, chunks, sim_matrix=sim_matrix, lang=lang)
+    if not valid_agendas:
+        logger.info("[AGENDA] 实录中未对齐到任何实质讨论的有效议题，降级为普通纪要")
+        return AgendaProcessResult(
+            has_valid_agenda=False,
+            valid_agendas=[],
+            tagged_transcript=transcript or "",
+        )
+
+    tagged = build_tagged_transcript_with_head_tail(chunks, valid_agendas)
+    return AgendaProcessResult(
+        has_valid_agenda=True,
+        valid_agendas=valid_agendas,
+        tagged_transcript=tagged,
+    )
+
+
+async def aprocess_agenda_for_minutes(
+    transcript: str,
+    agenda: AgendaPlan | dict[str, Any] | str = "",
+    *,
+    lang: str = "zh",
+    chunk_vecs: list[list[float]] | None = None,
+) -> AgendaProcessResult:
+    """异步入口：使用 .env 配置的 Embedding 模型增强对齐，异常时自动无感降级."""
+    t = (transcript or "").strip()
+    if not t or (not agenda and agenda != 0):
+        return AgendaProcessResult(
+            has_valid_agenda=False,
+            valid_agendas=[],
+            tagged_transcript=transcript or "",
+        )
+
+    plan = ensure_agenda_plan(agenda, transcript=t)
+    if not plan or not plan.items:
+        return AgendaProcessResult(
+            has_valid_agenda=False,
+            valid_agendas=[],
+            tagged_transcript=transcript or "",
+        )
+
+    chunks = _build_semantic_chunks(t)
+    valid_agendas = await aalign_agenda_with_transcript(plan, t, lang=lang, chunk_vecs=chunk_vecs)
     if not valid_agendas:
         logger.info("[AGENDA] 实录中未对齐到任何实质讨论的有效议题，降级为普通纪要")
         return AgendaProcessResult(

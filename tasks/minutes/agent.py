@@ -15,7 +15,7 @@ from typing import Any, AsyncGenerator
 
 from core.templates import load_template, resolve_template_id
 from infra.llm.client import LLMClient
-from tasks.minutes.agenda.alignment import ValidAgendaItem, process_agenda_for_minutes
+from tasks.minutes.agenda.alignment import ValidAgendaItem, aprocess_agenda_for_minutes
 from tasks.minutes.classifier.classifier import classify_template
 from tasks.minutes.multi_source import build_aux_rules_for_prompt, build_multi_source_context
 from tasks.minutes.postprocess import clean_markdown_fence, postprocess_minutes_markdown
@@ -229,7 +229,7 @@ async def stream_minutes_agent(
     else:
         logger.info("[AGENDA:INPUT] source=none mode=normal")
 
-    agenda_result = process_agenda_for_minutes(
+    agenda_result = await aprocess_agenda_for_minutes(
         transcript=transcript,
         agenda=agenda_source,
         lang=lang,
