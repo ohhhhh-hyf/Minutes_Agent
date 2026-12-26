@@ -499,7 +499,7 @@ _EVIDENCE_THRESHOLD = 0.45
 _STRONG_EVIDENCE_THRESHOLD = 0.90
 _MIN_TOPIC_CHARS = 50
 _SHORT_DECISION_CHARS = 25
-_SEM_FLOOR = 0.42
+_SEM_FLOOR = 0.50
 _OVERVIEW_GUARD_RE = re.compile(
     r"(?:今天有|以下|第一项|第二项|第三项|几个议题|主要议题|"
     r"\b(?:today we have|following topics|first topic|second topic)\b)",
